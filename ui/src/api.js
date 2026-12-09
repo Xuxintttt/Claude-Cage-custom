@@ -144,7 +144,9 @@ export async function native(action, extra = {}) {
     assertConnection(connection);
   }
   try {
-    const result = await nativeBridge().postMessage({ action, ...extra, connection_id: connection });
+    // The local website SSH picker accepts no caller-supplied target, path, or command.
+    const request = action === "websiteSsh" ? { action } : { action, ...extra, connection_id: connection };
+    const result = await nativeBridge().postMessage(request);
     assertConnection(connection);
     return result;
   }

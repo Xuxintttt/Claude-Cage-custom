@@ -167,12 +167,17 @@ func stopWindowsCoreAfterFailure(profile string, cause error) error {
 	return cause
 }
 
-func startWindowsCore(ctx context.Context, profile string, s Store) error {
+func startWindowsCore(ctx context.Context, profile string, s Store, preserve bool) error {
 	name, err := PhysicalInterface(ctx)
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(Dir(profile), "config.yaml")
+	if preserve {
+		if err := prepareCoreConfig(profile, s, name, true); err != nil {
+			return err
+		}
+	}
 	if BindingMatches(path, name) && Running(ctx, profile, s) {
 		return nil
 	}
@@ -194,18 +199,13 @@ func startWindowsCore(ctx context.Context, profile string, s Store) error {
 	if _, err := WindowsSocket(profile); err != nil {
 		return err
 	}
-	b, err := s.Runtime(profile)
-	if err != nil {
-		return err
-	}
-	b, err = BindInterface(b, name)
-	if err != nil {
-		return err
-	}
-	if err := Write(path, b); err != nil {
+	if err := prepareCoreConfig(profile, s, name, preserve); err != nil {
 		return err
 	}
 	if err := removeWindowsCoreSocket(profile); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	log := CoreLogStream(diagnostics.New(profile), profile, "warn")

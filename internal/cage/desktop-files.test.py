@@ -155,6 +155,57 @@ class FileBrokerTests(unittest.TestCase):
         self.assertNotIn(key, self.broker.requests)
         self.assertIsNone(self.delivered[-1][1])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'uses the private guest Unix socket and inotify')
+    def test_download_controls_use_backend_state_and_preserve_all_files(self):
+        def load(name, filename):
+            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        downloads = load('socket_downloads', 'desktop-downloads.py')
+        copier = load('socket_download_copy', 'save-download.py')
+        root = Path(self.temp.name)
+        workspace = root / 'shared'
+        workspace.mkdir()
+        manager = downloads.Downloads(root / 'private', str(workspace), copier.copy_to_workspace)
+        self.addCleanup(manager.close)
+        self.broker.downloads = manager
+        sock = root / 'files.sock'
+        server = files.FileServer(str(sock), files.Handler)
+        server.broker = self.broker
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        class UnixConn(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.settimeout(3)
+                self.sock.connect(str(sock))
+        def post(route, key):
+            connection = UnixConn('localhost')
+            try:
+                connection.request('POST', route, json.dumps({'id': key}).encode(), {'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+        try:
+            target = Path(manager.begin('retained.txt'))
+            key = manager.snapshot()[0]['id']
+            self.assertEqual(post('/download-dismiss', key)[0], 400)
+            self.assertEqual(len(manager.snapshot()), 1)
+            self.assertEqual(post('/download-stop-waiting', key), (200, b'{"ok": true}'))
+            self.assertEqual(manager.snapshot()[0]['state'], 'canceled')
+            target.write_bytes(b'late file is retained')
+            self.assertEqual(post('/download-dismiss', key), (200, b'{"ok": true}'))
+            self.assertEqual(manager.snapshot(), [])
+            self.assertEqual(target.read_bytes(), b'late file is retained')
+            self.assertFalse((workspace / 'Downloads').exists())
+            self.assertEqual(post('/download-dismiss', key)[0], 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_thread.join(2)
+
 
 @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('DBUS_SESSION_BUS_ADDRESS'),
                      'requires an isolated Linux D-Bus session')
@@ -295,7 +346,6 @@ class DesktopFileDBusTests(unittest.TestCase):
         # Verify portal advertises FileChooser version 4 for Electron defaultPath support.
         portal_source = Path(__file__).with_name('desktop-files.py').read_text()
         self.assertIn('self.new_uint(4)', portal_source)
-        self.assertIn("self.option(options, 'current_name', '') or 'download'", portal_source)
         # Verify open_socket_path prefers $XDG_RUNTIME_DIR/files.sock when present.
         sock_path = root / 'files.sock'
         srv = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)

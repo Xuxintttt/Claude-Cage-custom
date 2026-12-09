@@ -21,6 +21,29 @@ import uuid
 
 LIMIT = 2 * 1024 ** 3
 TEMP_SUFFIXES = ('.crdownload', '.part', '.tmp', '.download', '.opdownload')
+ACTIVE_STATES = ('awaiting_file', 'downloading', 'saving')
+TERMINAL_STATES = ('saved', 'failed', 'canceled')
+WAIT_FOR_FILE_TIMEOUT = 120.0
+DOWNLOAD_IDLE_TIMEOUT = 1800.0
+WATCH_POLL_INTERVAL = 0.2
+
+
+def _open_directory_without_links(path):
+    """Pin each absolute component; never follow a suggested directory link."""
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('保存目录必须是受控的客机下载目录')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def valid_name(name):
@@ -134,6 +157,8 @@ class Downloads:
         self.copy_lock = threading.Lock()
         self._watcher_lock_fd = None
         self._watcher_stop = threading.Event()
+        self._home_thread = None
+        self._workers = {}
         self.records = {}
         try:
             if self.manifest.stat().st_size > 1024 * 1024:
@@ -143,8 +168,15 @@ class Downloads:
                 if (not re.fullmatch(r'[a-f0-9-]{36}', item['id']) or not valid_name(item['name'])
                         or not valid_name(item['sourceName'])):
                     continue
-                if item['state'] in ('downloading', 'saving'):
-                    item.update(state='failed', error='下载或保存被中断；已完整写入的文件可重试保存。')
+                if item['state'] in ACTIVE_STATES:
+                    if not item.get('complete') and self._is_empty_request(item):
+                        item.update(state='canceled', error='保存请求未收到文件，等待已结束。')
+                    else:
+                        item.update(state='failed', error='文件跟踪或保存被中断；已完整写入的文件可重试保存。')
+                elif (item['state'] == 'failed' and not item.get('complete')
+                      and item.get('error') == '长时间未收到完整文件，请从原应用重新下载'
+                      and self._is_empty_request(item)):
+                    item.update(state='canceled', error='保存请求未收到文件，等待已结束。')
                 item['retryable'] = bool(item.get('complete') and self.source(item).is_file()
                                          and item['state'] == 'failed')
                 self.records[item['id']] = item
@@ -155,6 +187,16 @@ class Downloads:
 
     def close(self):
         self._watcher_stop.set()
+        with self.lock:
+            workers = list(self._workers.values())
+            for stop, _ in workers:
+                stop.set()
+        # Never close an inotify descriptor from another thread (its number may
+        # be reused). Workers own their descriptors and wake on this short poll.
+        deadline = time.monotonic() + 5
+        for thread in [thread for _, thread in workers] + [self._home_thread]:
+            if thread and thread is not threading.current_thread():
+                thread.join(max(0, deadline - time.monotonic()))
         if self._watcher_lock_fd is not None:
             try:
                 os.close(self._watcher_lock_fd)
@@ -182,13 +224,18 @@ class Downloads:
 
     def snapshot(self):
         with self.lock:
-            return [{key: value for key, value in item.items()
-                     if key not in ('sourceName', 'complete', 'sourcePath', 'sourceStat')}
-                    for item in reversed(list(self.records.values()))]
+            result = []
+            for item in reversed(list(self.records.values())):
+                public = {key: value for key, value in item.items()
+                          if key not in ('sourceName', 'complete', 'sourcePath', 'sourceStat', 'portalSource', 'reservedIdentity')}
+                public['canStopWaiting'] = item['state'] in ('awaiting_file', 'downloading') and not item.get('complete')
+                public['canDismiss'] = item['state'] in TERMINAL_STATES and item['id'] not in self._workers
+                result.append(public)
+            return result
 
     def _wait_for_item(self, item, timeout=15.0):
         deadline = time.monotonic() + timeout
-        while item['state'] in ('downloading', 'saving'):
+        while item['state'] in ACTIVE_STATES:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -238,9 +285,14 @@ class Downloads:
         for item in reversed(list(self.records.values())):
             if item.get('sourcePath') != path:
                 continue
+            # A portal-selected path is owned by its exact request while its
+            # watcher is alive. The general Downloads watcher must not invent a
+            # second UUID for those same bytes.
+            if item.get('portalSource') and item['id'] in self._workers:
+                return item
             if item.get('sourceStat') != fingerprint:
                 continue
-            if item['state'] in ('downloading', 'saving', 'saved'):
+            if item['state'] in (*ACTIVE_STATES, 'saved'):
                 return item
         return None
 
@@ -263,9 +315,11 @@ class Downloads:
                     self._wait_for_item(existing)
                     if existing['state'] == 'saved':
                         return existing
-                    if existing['state'] in ('downloading', 'saving'):
+                    if existing['state'] in ACTIVE_STATES:
                         raise ValueError('文件尚未保存完成，请稍后重试')
-                if sum(item['state'] in ('downloading', 'saving') for item in self.records.values()) >= 50:
+                if self._watcher_stop.is_set():
+                    raise ValueError('下载跟踪服务已关闭')
+                if sum(item['state'] in ACTIVE_STATES for item in self.records.values()) >= 50:
                     raise ValueError('同时下载的文件过多，请等待下载完成')
                 key = str(uuid.uuid4())
                 item = dict(
@@ -330,7 +384,8 @@ class Downloads:
             if watch < 0:
                 os.close(inotify_fd)
                 return
-            threading.Thread(target=self._watch_user_downloads, args=(inotify_fd,), daemon=True).start()
+            self._home_thread = threading.Thread(target=self._watch_user_downloads, args=(inotify_fd,), daemon=True)
+            self._home_thread.start()
         except OSError:
             return
 
@@ -339,7 +394,7 @@ class Downloads:
         moved = set()
         try:
             while not self._watcher_stop.is_set():
-                if not select.select([fd], [], [], 1.0)[0]:
+                if not select.select([fd], [], [], WATCH_POLL_INTERVAL)[0]:
                     continue
                 try:
                     data = os.read(fd, 65536)
@@ -373,11 +428,12 @@ class Downloads:
                         moved.discard(name)
                         if state != 'closed':
                             continue
-                        threading.Thread(
-                            target=self._publish_user_file_quietly,
-                            args=(target,),
-                            daemon=True,
-                        ).start()
+                        with self.lock:
+                            claimed = any(item.get('portalSource') and self.source(item) == target
+                                          and (item['id'] in self._workers or item['state'] == 'canceled')
+                                          for item in self.records.values())
+                        if not claimed and not self._watcher_stop.is_set():
+                            self._publish_user_file_quietly(target)
         except OSError:
             pass
         finally:
@@ -452,15 +508,110 @@ class Downloads:
         """Translate retained SaveFile staging locations to the published file."""
         return self.resolve_open(path)['path']
 
-    def begin(self, name):
+    def _suggested_destination(self, name, current_folder, current_file):
+        """Honor a safe explicit guest folder, never a host/shared arbitrary path."""
+        if current_file:
+            selected = Path(current_file)
+            if selected.name != name:
+                raise ValueError('建议保存文件名与下载文件名不一致')
+            if current_folder and Path(current_folder) != selected.parent:
+                raise ValueError('建议保存目录不一致')
+            current_folder = str(selected.parent)
+        if not current_folder:
+            return None, None
+        folder = Path(current_folder)
+        if not folder.is_absolute() or '..' in folder.parts:
+            raise ValueError('保存目录必须是受控的客机下载目录')
+        for item in self.records.values():
+            if (not item.get('sourcePath') or item.get('portalSource')) and self.source(item) == folder / name:
+                if item.get('portalSource') and (folder != self.user_downloads_dir
+                                                or folder.is_relative_to(Path(self.workspace))):
+                    raise ValueError('保存目录不属于当前客机下载位置')
+                # Only an explicit reference to this exact still-unused stage
+                # may reuse an ID. Names or close timestamps are not identities.
+                if item['state'] == 'awaiting_file' and item['id'] in self._workers and not self.source(item).exists():
+                    fd = _open_directory_without_links(folder)
+                    os.close(fd)
+                    return folder, item
+                if item.get('portalSource') and item['state'] == 'awaiting_file' and item['id'] in self._workers:
+                    fd = self._open_user_file(self.source(item))
+                    if fd is not None:
+                        try:
+                            info = os.fstat(fd)
+                            if ([info.st_dev, info.st_ino] == item.get('reservedIdentity')
+                                    and info.st_size == 0 and _writer_state(fd) == 'closed'):
+                                return folder, item
+                        finally:
+                            os.close(fd)
+                raise ValueError('所选暂存位置已使用，请选择新的保存位置')
+        if folder != self.user_downloads_dir or folder.is_relative_to(Path(self.workspace)):
+            raise ValueError('仅支持客机 Downloads 或当前保存请求的私有暂存目录')
+        home_fd = _open_directory_without_links(self.home_dir)
+        try:
+            try:
+                os.mkdir('Downloads', 0o700, dir_fd=home_fd)
+            except FileExistsError:
+                pass
+            fd = os.open('Downloads', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or info.st_dev != os.fstat(home_fd).st_dev:
+                    raise ValueError('客机 Downloads 目录不属于当前用户或是共享挂载')
+            finally:
+                os.close(fd)
+        finally:
+            os.close(home_fd)
+        return folder, None
+
+    def _start_worker(self, item, function, *args):
+        stop = threading.Event()
+        def run():
+            try:
+                function(item, *args, stop=stop)
+            finally:
+                with self.lock:
+                    if self._workers.get(item['id']) == (stop, thread):
+                        self._workers.pop(item['id'], None)
+                    self.state_changed.notify_all()
+        thread = threading.Thread(target=run, daemon=True)
+        self._workers[item['id']] = (stop, thread)
+        thread.start()
+
+    def begin(self, name, current_folder=None, current_file=None):
         if not valid_name(name):
             raise ValueError('下载文件名无效')
         with self.lock:
-            if sum(item['state'] in ('downloading', 'saving') for item in self.records.values()) >= 50:
+            if self._watcher_stop.is_set():
+                raise ValueError('下载跟踪服务已关闭')
+            folder, existing = self._suggested_destination(name, current_folder, current_file)
+            if existing is not None:
+                return str(self.source(existing))
+            if sum(item['state'] in ACTIVE_STATES for item in self.records.values()) >= 50:
                 raise ValueError('同时下载的文件过多，请等待下载完成')
             key = str(uuid.uuid4())
-            folder = self.directory / key
-            folder.mkdir(mode=0o700)
+            item = dict(id=key, name=name, sourceName=name, state='awaiting_file', target='desktop',
+                        startedAt=datetime.now(timezone.utc).isoformat(), complete=False, retryable=False)
+            if folder is None:
+                folder = self.directory / key
+                folder.mkdir(mode=0o700)
+            else:
+                # Reserve a new ordinary file atomically before installing our
+                # watch, so this empty placeholder cannot look like completion.
+                # Existing files are never selected or overwritten automatically.
+                parent = _open_directory_without_links(folder)
+                try:
+                    try:
+                        reserved = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+                    except FileExistsError:
+                        raise ValueError('建议保存位置已有文件；不会覆盖，请选择新的文件名') from None
+                    try:
+                        info = os.fstat(reserved)
+                        item.update(sourcePath=str(folder / name), portalSource=True,
+                                    reservedIdentity=[info.st_dev, info.st_ino])
+                    finally:
+                        os.close(reserved)
+                finally:
+                    os.close(parent)
             # Watch before handing the URI to Chromium, including very small exports.
             libc = C.CDLL(None, use_errno=True)
             fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -470,8 +621,6 @@ class Downloads:
             if watch < 0:
                 os.close(fd)
                 raise OSError(C.get_errno(), '无法监听下载目录')
-            item = dict(id=key, name=name, sourceName=name, state='downloading', target='desktop',
-                        startedAt=datetime.now(timezone.utc).isoformat(), complete=False, retryable=False)
             self.records[key] = item
             try:
                 self.persist()
@@ -479,24 +628,36 @@ class Downloads:
                 del self.records[key]
                 os.close(fd)
                 raise
-            threading.Thread(target=self.watch, args=(item, fd), daemon=True).start()
+            self._start_worker(item, self.watch, fd)
             return str(self.source(item))
 
-    def watch(self, item, fd):
+    def watch(self, item, fd, *, stop):
         wrote_target = False
         moved_target = False
+        last_activity = time.monotonic()
         try:
-            while True:
-                if not select.select([fd], [], [], 1800)[0]:
-                    raise ValueError('长时间未收到完整文件，请从原应用重新下载')
-                data = os.read(fd, 65536)
+            while not stop.is_set() and not self._watcher_stop.is_set():
+                ready = select.select([fd], [], [], WATCH_POLL_INTERVAL)[0]
+                data = os.read(fd, 65536) if ready else b''
                 offset = 0
                 while offset + 16 <= len(data):
                     _, mask, _, length = struct.unpack_from('iIII', data, offset)
                     name = os.fsdecode(data[offset + 16:offset + 16 + length].split(b'\0')[0])
                     offset += 16 + length
+                    if stop.is_set() or self._watcher_stop.is_set():
+                        return
                     if mask & 0x4000:  # IN_Q_OVERFLOW: never infer completion from size stability.
                         raise ValueError('下载完成通知丢失，请重新下载')
+                    relevant = name in (item['sourceName'], item['sourceName'] + '.crdownload')
+                    if relevant:
+                        last_activity = time.monotonic()
+                    if relevant and mask & (0x2 | 0x80):
+                        with self.lock:
+                            if stop.is_set():
+                                return
+                            if item['state'] == 'awaiting_file':
+                                item['state'] = 'downloading'
+                                self.persist()
                     if mask & 0x200 and (name == item['sourceName'] + '.crdownload'
                                          or (name == item['sourceName'] and (wrote_target or moved_target))):
                         with self.lock:
@@ -518,14 +679,93 @@ class Downloads:
                         if state in ('open', 'missing'):
                             continue
                         with self.lock:
+                            if stop.is_set():
+                                return
                             item.update(complete=True, state='saving')
+                            if item.get('sourcePath'):
+                                source_fd = self._open_user_file(self.source(item))
+                                if source_fd is None:
+                                    raise ValueError('下载源文件无效')
+                                try:
+                                    item['sourceStat'] = _stat_fingerprint(os.fstat(source_fd))
+                                finally:
+                                    os.close(source_fd)
                             self.persist()
                         self.save(item)
                         return
+                # Unrelated writes in a shared guest Downloads directory must
+                # not keep a request alive. Only this request refreshes its clock.
+                with self.lock:
+                    if stop.is_set() or self._watcher_stop.is_set():
+                        return
+                    timeout = WAIT_FOR_FILE_TIMEOUT if item['state'] == 'awaiting_file' else DOWNLOAD_IDLE_TIMEOUT
+                    if time.monotonic() - last_activity >= timeout:
+                        if self._has_writer(item):
+                            last_activity = time.monotonic()
+                            continue
+                        if item['state'] == 'awaiting_file':
+                            item.update(state='canceled', retryable=False, error='应用未写入文件，已结束等待；没有取消应用本身的操作。')
+                            self.persist()
+                            return
+                        raise ValueError('长时间未收到完整文件，请从原应用重新下载')
         except Exception as error:
-            self.failed(item, error)
+            if not stop.is_set() and not self._watcher_stop.is_set():
+                self.failed(item, error)
         finally:
             os.close(fd)
+
+    def _has_writer(self, item):
+        source = self.source(item)
+        candidates = [source, source.with_name(source.name + '.crdownload')]
+        if not item.get('sourcePath'):
+            try:
+                candidates = list(source.parent.iterdir())
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+        return any(target_writer_state(path) in ('open', 'invalid') for path in candidates)
+
+    def _is_empty_request(self, item):
+        source = self.source(item)
+        if item.get('sourcePath'):
+            return not any(os.path.lexists(path) for path in (source, source.with_name(source.name + '.crdownload')))
+        try:
+            return not any(source.parent.iterdir())
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
+    def stop_waiting(self, key):
+        with self.lock:
+            item = self.records.get(key)
+            if not item or item['state'] not in ('awaiting_file', 'downloading') or item.get('complete'):
+                raise ValueError('此记录没有可结束的文件等待')
+            if self._has_writer(item):
+                raise ValueError('应用仍在写入文件，暂时不能结束跟踪')
+            worker = self._workers.get(key)
+            if worker:
+                worker[0].set()
+            item.update(state='canceled', retryable=False,
+                        error='已结束等待；应用本身未被取消，所有文件均保留。')
+            self.persist()
+        if worker:
+            worker[1].join(2)
+            if worker[1].is_alive():
+                raise ValueError('正在结束文件跟踪，请稍后刷新')
+        return {'ok': True}
+
+    def dismiss(self, key):
+        with self.lock:
+            item = self.records.get(key)
+            if not item or not re.fullmatch(r'[a-f0-9-]{36}', key):
+                raise ValueError('下载记录不存在')
+            if item['state'] not in TERMINAL_STATES or key in self._workers or self._has_writer(item):
+                raise ValueError('文件仍在处理，不能清除记录')
+            del self.records[key]
+            self.persist()
+        return {'ok': True}
 
     def failed(self, item, error):
         with self.lock:
@@ -537,7 +777,7 @@ class Downloads:
                 item['error'] = '无法保存下载记录，请检查客机可用空间'
                 self.state_changed.notify_all()
 
-    def save(self, item):
+    def save(self, item, *, stop=None):
         try:
             with self.copy_lock:
                 if item.get('sourcePath'):
@@ -567,12 +807,16 @@ class Downloads:
 
     def retry(self, key):
         with self.lock:
+            if self._watcher_stop.is_set():
+                raise ValueError('下载跟踪服务已关闭')
             item = self.records.get(key)
             if not item or item['state'] != 'failed' or not item['retryable']:
                 raise ValueError('完整下载源文件不可用，请重新下载')
+            if key in self._workers:
+                raise ValueError('上次保存仍在结束，请稍后重试')
             item.update(state='saving', retryable=False)
             self.persist()
-            threading.Thread(target=self.save, args=(item,), daemon=True).start()
+            self._start_worker(item, self.save)
         return {'ok': True}
 
 

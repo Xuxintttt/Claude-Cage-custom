@@ -324,6 +324,10 @@ class Handler(BaseHTTPRequestHandler):
                     result = broker.complete_open(value.get('id', ''), value.get('error', ''))
                 elif route.path == '/download-retry' and broker.downloads:
                     result = broker.downloads.retry(value.get('id', ''))
+                elif route.path == '/download-stop-waiting' and broker.downloads:
+                    result = broker.downloads.stop_waiting(value.get('id', ''))
+                elif route.path == '/download-dismiss' and broker.downloads:
+                    result = broker.downloads.dismiss(value.get('id', ''))
                 else:
                     raise ValueError('文件操作无效')
             else:
@@ -391,7 +395,9 @@ class Portal:
         self.n_children = bind(self.glib, 'g_variant_n_children', C.c_size_t, p)
         self.string = bind(self.glib, 'g_variant_get_string', s, p, p)
         self.boolean = bind(self.glib, 'g_variant_get_boolean', C.c_int, p)
+        self.fixed_array = bind(self.glib, 'g_variant_get_fixed_array', p, p, C.POINTER(C.c_size_t), C.c_size_t)
         self.lookup = bind(self.glib, 'g_variant_lookup_value', p, p, s, p)
+        self.is_type = bind(self.glib, 'g_variant_is_of_type', C.c_int, p, p)
         self.unref = bind(self.glib, 'g_variant_unref', None, p)
         self.new_string = bind(self.glib, 'g_variant_new_string', p, s)
         self.new_path = bind(self.glib, 'g_variant_new_object_path', p, s)
@@ -470,6 +476,28 @@ class Portal:
             return default
         try:
             return bool(self.boolean(value)) if isinstance(default, bool) else self.string(value, None).decode()
+        finally:
+            self.unref(value)
+
+    def path_option(self, options, name):
+        # FileChooser paths use a NUL-terminated ay, not a D-Bus string.
+        value = self.lookup(options, name.encode(), None)
+        if not value:
+            return None
+        try:
+            if not self.is_type(value, b'ay'):
+                raise ValueError('建议保存路径必须使用字节数组')
+            size = C.c_size_t()
+            pointer = self.fixed_array(value, C.byref(size), 1)
+            if not pointer or not 1 < size.value <= 4096:
+                raise ValueError('建议保存路径无效')
+            raw = C.string_at(pointer, size.value)
+            if not raw.endswith(b'\0') or b'\0' in raw[:-1]:
+                raise ValueError('建议保存路径无效')
+            path = os.fsdecode(raw[:-1])
+            if not Path(path).is_absolute() or '..' in Path(path).parts:
+                raise ValueError('建议保存路径必须是客机绝对路径')
+            return path
         finally:
             self.unref(value)
 
@@ -589,7 +617,10 @@ class Portal:
                     if saving:
                         if not self.broker.downloads:
                             raise ValueError('下载服务不可用')
-                        destination = self.broker.downloads.begin(self.option(options, 'current_name', '') or 'download')
+                        current_file = self.path_option(options, 'current_file')
+                        current_folder = self.path_option(options, 'current_folder')
+                        name = self.option(options, 'current_name', '') or (Path(current_file).name if current_file else 'download')
+                        destination = self.broker.downloads.begin(name, current_folder=current_folder, current_file=current_file)
                 except Exception:
                     self.unregister(self.connection, self.objects.pop(handle))
                     if key:

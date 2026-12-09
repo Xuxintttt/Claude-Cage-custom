@@ -13,13 +13,14 @@ assert.ok(script);
 const fileActions = [...(script.match(/const fileActions = new Set\(\[([\s\S]*?)\]\)/)?.[1] ?? '').matchAll(/'(\w+)'/g)].map(m => m[1]);
 const manifest = loadManifest();
 
-function bridge() {
+function bridge(activated = false) {
   let reply, sent;
   const timers = new Map();
   const window = {};
   window.top = window;
   vm.runInNewContext(script, {
     window, location: { protocol: 'http:', hostname: 'localhost' }, crypto: { randomUUID },
+    navigator: { userActivation: { isActive: activated } },
     chrome: { webview: {
       addEventListener: (_, callback) => { reply = callback; },
       postMessage: value => { sent = value; },
@@ -34,6 +35,35 @@ function bridge() {
     timers,
   };
 }
+
+test('website SSH requires a real active user gesture before sending a native request', async () => {
+  const background = bridge();
+  await assert.rejects(background.call({ action: 'websiteSsh' }), /请点击/);
+  assert.equal(background.sent, undefined);
+  assert.equal(background.timers.size, 0);
+  const clicked = bridge(true);
+  const pending = clicked.call({ action: 'websiteSsh' });
+  assert.equal(clicked.sent.request.action, 'websiteSsh');
+  const command = 'ssh -F ~/.ssh/cage-sites/0123456789abcdef01234567/config website';
+  clicked.reply({ result: { command } });
+  assert.deepEqual(await pending, { command });
+});
+
+test('website SSH is declared as a Windows-only native action', () => {
+  assert.ok(manifest.actions.has('websiteSsh'));
+  assert.equal(manifest.unsupported.websiteSsh.windows, undefined);
+  assert.ok(manifest.unsupported.websiteSsh.macos);
+  assert.ok(manifest.unsupported.websiteSsh.linux);
+});
+
+test('native receiver verifies browser activation again before opening website SSH', () => {
+  const receiver = source.slice(source.indexOf('case "websiteSsh":'), source.indexOf('case "remoteInput":'));
+  assert.match(receiver, /await WebsiteSsh\.HasCurrentUserActivation/);
+  assert.match(receiver, /core!\.ExecuteScriptAsync\("Boolean\(navigator\.userActivation\?\.isActive\)"\)/);
+  assert.match(receiver, /Form\.ActiveForm == this/);
+  assert.match(receiver, /IsWebsiteSshDocument\(core, document\.NavigationId\)/);
+  assert.ok(receiver.indexOf('HasCurrentUserActivation') < receiver.indexOf('WebsiteSsh.Choose'));
+});
 
 test('native file replies remain pending beyond four minutes and through the backend deadline', async () => {
   assert.ok(fileActions.length >= 10, 'fileActions not found in BridgeScript');

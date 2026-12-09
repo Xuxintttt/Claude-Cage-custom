@@ -150,20 +150,11 @@ func NewHandler(opts HandlerOptions) (dns.Handler, error) {
 	return h, nil
 }
 
-// Exchange overrides upstream resolution; a failed exchange returns SERVFAIL.
+// Exchange overrides upstream resolution; a failed or empty exchange returns
+// SERVFAIL. When configured, non-query opcodes are refused without forwarding.
 var Exchange func(context.Context, *dns.Msg) (*dns.Msg, error)
 
 func (h *Handler) handleQuery(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
-	if Exchange != nil {
-		defer w.Close()
-		answer, err := Exchange(ctx, req)
-		if err != nil {
-			answer = new(dns.Msg)
-			answer.SetRcode(req, dns.RcodeServerFailure)
-		}
-		_ = w.WriteMsg(answer)
-		return
-	}
 	var (
 		reply   dns.Msg
 		handled bool
@@ -366,6 +357,21 @@ func (h *Handler) handleDefault(w dns.ResponseWriter, req *dns.Msg) {
 }
 
 func (h *Handler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
+	// Fence every opcode before dispatch: the legacy default handler uses
+	// ordinary host DNS, and DNS servers accept NOTIFY as well as QUERY.
+	if exchange := Exchange; exchange != nil {
+		defer w.Close()
+		answer := new(dns.Msg).SetRcode(req, dns.RcodeRefused)
+		if req.Opcode == dns.OpcodeQuery {
+			var err error
+			answer, err = exchange(context.Background(), req)
+			if err != nil || answer == nil {
+				answer = new(dns.Msg).SetRcode(req, dns.RcodeServerFailure)
+			}
+		}
+		_ = w.WriteMsg(answer)
+		return
+	}
 	switch req.Opcode {
 	case dns.OpcodeQuery:
 		h.handleQuery(context.Background(), w, req)

@@ -21,15 +21,19 @@ internal sealed class AppUpdater : IDisposable
     private InstallPlan? prepared;
     private bool commitRequested;
     private readonly bool standaloneCLI;
+    private readonly Func<bool> customBuild;
+    private const string CustomUpdateMessage = "此定制版使用独立软件包更新，不下载或安装上游应用更新。";
     private ChannelWriter<Dictionary<string, object?>>? cliProgress;
 
-    public AppUpdater(Action<Dictionary<string, object?>> changed, Action quit, Action reconnect, Func<string>? readPublisher = null, Action<string>? report = null, Func<bool>? canUpgradeUnsigned = null, bool standaloneCLI = false)
+    public AppUpdater(Action<Dictionary<string, object?>> changed, Action quit, Action reconnect, Func<string>? readPublisher = null, Action<string>? report = null, Func<bool>? canUpgradeUnsigned = null, bool standaloneCLI = false, Func<bool>? customBuild = null)
     {
         this.changed = changed; this.quit = quit; this.reconnect = reconnect;
         this.readPublisher = readPublisher ?? Authenticode.OwnPublisher;
         this.canUpgradeUnsigned = canUpgradeUnsigned ?? DefaultCanUpgradeUnsigned;
         this.report = report;
         this.standaloneCLI = standaloneCLI;
+        this.customBuild = customBuild ?? (() => Backend.CustomProfile);
+        if (this.customBuild()) { state["phase"] = "manual"; state["message"] = CustomUpdateMessage; return; }
         if (standaloneCLI) return;
         try
         {
@@ -50,6 +54,7 @@ internal sealed class AppUpdater : IDisposable
 
     public Dictionary<string, object?> Handle(string operation)
     {
+        if (customBuild()) { Change("manual", CustomUpdateMessage); return new(state); }
         if (cliProgress != null && operation != "status")
             return new(state) { ["message"] = "此次更新由终端发起，请在运行 cage update 的终端确认或取消" };
         if (Backend.ClientOnly)
@@ -121,6 +126,7 @@ internal sealed class AppUpdater : IDisposable
     // background writer touches the pipe while workbench events are published.
     public async Task<int> RunCLI(Stream input, Stream output, UpdateClients clients, CancellationToken lifetime = default)
     {
+        if (customBuild()) return await CliUpdate.Failure(output, CustomUpdateMessage);
         if (cliProgress != null || cancellation != null || commitRequested)
             return await CliUpdate.Failure(output, "已有更新正在进行，请稍后重试");
         var states = Channel.CreateBounded<Dictionary<string, object?>>(new BoundedChannelOptions(16) {
@@ -169,6 +175,7 @@ internal sealed class AppUpdater : IDisposable
 
     private static bool DefaultCanUpgradeUnsigned()
     {
+        if (Backend.CustomProfile) return false;
         if (Environment.GetEnvironmentVariable("CAGE_DISABLE_OFFICIAL_UPGRADE") == "1") return false;
         try
         {
@@ -194,6 +201,7 @@ internal sealed class AppUpdater : IDisposable
 
     public void MarkReady()
     {
+        if (customBuild()) return;
         if (!Guid.TryParse(Environment.GetEnvironmentVariable("CAGE_UPDATE_CONFIRMATION"), out var token)) return;
         Directory.CreateDirectory(Root); UpdatePolicy.PlainPath(Root);
         File.WriteAllText(Path.Combine(Root, "launch-" + token + ".json"), JsonSerializer.Serialize(new { version = Version }));
@@ -203,6 +211,7 @@ internal sealed class AppUpdater : IDisposable
 
     private async Task Run(bool checkOnly)
     {
+        if (customBuild()) { Change("manual", CustomUpdateMessage); return; }
         // The backend reports progress at least once per retry. Bound its silence
         // rather than the transfer, so a slow connection can still finish.
         var silence = TimeSpan.FromMinutes(10);
@@ -294,6 +303,7 @@ internal sealed class AppUpdater : IDisposable
 
     private async Task Install(UpdateClients? clients = null, Func<Task>? handedOff = null)
     {
+        if (customBuild()) { Change("manual", CustomUpdateMessage); return; }
         if (prepared == null) return;
         cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var token = cancellation.Token;

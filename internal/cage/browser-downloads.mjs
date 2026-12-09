@@ -9,12 +9,14 @@ const guidPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const terminalStates = new Set(["saved", "failed", "canceled"]);
 
 export class DownloadManager {
-  constructor({ directory, save, changed = () => {}, cancel = () => {} }) {
+  constructor({ directory, save, changed = () => {}, cancel = () => {}, control }) {
     this.directory = directory;
     this.manifest = join(directory, "download-state.json");
     this.save = save;
     this.changed = changed;
     this.cancel = cancel;
+    this.control = control;
+    this.pendingControls = new Set();
     this.records = new Map();
     this.queue = Promise.resolve();
     this.lastProgress = 0;
@@ -53,7 +55,7 @@ export class DownloadManager {
           updatedAt: item.updatedAt, sourceReady: item.sourceReady === true,
           ...(typeof item.path === "string" && item.path.length < 8192 ? { path: item.path } : {}),
           ...(typeof item.error === "string" ? { error: item.error.slice(0, 300) } : {}) };
-        if (record.state === "downloading") {
+        if (record.state === "downloading" || record.state === "paused") {
           record.state = "failed";
           record.sourceReady = false;
           record.error = "下载被中断，请从原网页重新下载。";
@@ -143,7 +145,7 @@ export class DownloadManager {
 
   progress({ guid, state, receivedBytes, totalBytes }) {
     const record = this.records.get(guid);
-    if (!record || record.state !== "downloading") return;
+    if (!record || !["downloading", "paused"].includes(record.state)) return;
     record.receivedBytes = Number(receivedBytes) || 0;
     record.totalBytes = Number(totalBytes) || 0;
     if (state === "completed") {
@@ -157,6 +159,55 @@ export class DownloadManager {
       this.lastProgress = Date.now();
       this.publish(record, false);
     }
+  }
+
+  // Chrome owns transfers and resume support. Never infer a successful pause
+  // from a button click or restart a URL outside the isolated browser.
+  syncBrowser(items) {
+    for (const item of items) {
+      const record = this.records.get(item.id);
+      if (!record || record.sourceReady || ["saving", "saved"].includes(record.state)) continue;
+      // An explicitly discarded staged file must not be re-enqueued merely
+      // because Chrome still retains its completed history entry.
+      if (record.state === "canceled" && item.state !== "interrupted") continue;
+      const before = JSON.stringify(record);
+      const previousState = record.state;
+      if (Number.isFinite(item.receivedBytes)) record.receivedBytes = Math.max(0, item.receivedBytes);
+      if (Number.isFinite(item.totalBytes)) record.totalBytes = Math.max(0, item.totalBytes);
+      record.canPause = item.state === "in_progress" && !item.paused;
+      record.canResume = item.canResume === true && (item.paused || item.state === "interrupted");
+      if (item.state === "in_progress") {
+        record.state = item.paused ? "paused" : "downloading";
+        delete record.error;
+      } else if (item.state === "interrupted") {
+        record.state = item.error === "USER_CANCELED" ? "canceled" : "failed";
+        record.error = item.error === "USER_CANCELED" ? "下载已取消。" :
+          `下载中断（${String(item.error || "UNKNOWN").replace(/[^A-Z_]/g, "").slice(0, 80)}）。${record.canResume ? "可以重试继续下载。" : "请从原网页重新下载。"}`;
+      } else if (item.state === "complete") {
+        // CDP normally supplies completion; recover a missed completion event.
+        if (record.state === "failed" && !this.sourceExists(record.id)) continue;
+        record.sourceReady = true;
+        this.enqueue(record);
+        continue;
+      }
+      if (before !== JSON.stringify(record)) this.publish(record, previousState !== record.state);
+    }
+  }
+
+  async transfer(action, id) {
+    const record = guidPattern.test(id) ? this.records.get(id) : undefined;
+    if (!record || !this.control) throw new Error("下载记录不存在或浏览器暂不支持此操作。");
+    if (!["pause", "resume", "cancel"].includes(action)) throw new Error("下载操作无效。");
+    if (record.sourceReady || ["saving", "saved"].includes(record.state)) throw new Error("下载已完成，不能再操作传输。");
+    if (action === "pause" && record.state !== "downloading") throw new Error("当前下载不能暂停。");
+    if (action === "resume" && record.state !== "paused" && !record.canResume) throw new Error("无法继续，请从原网页重新下载。");
+    if (this.pendingControls.has(id)) throw new Error("正在处理此下载，请稍候。");
+    this.pendingControls.add(id);
+    try {
+      const item = await this.control(action, id);
+      this.syncBrowser([item]);
+      return { ok: true };
+    } finally { this.pendingControls.delete(id); }
   }
 
   retry(id) {
@@ -182,7 +233,7 @@ export class DownloadManager {
   discard(id) {
     const record = guidPattern.test(id) ? this.records.get(id) : undefined;
     if (!record) throw new Error("下载记录不存在。");
-    if (record.state === "downloading" || record.state === "saving") {
+    if (record.state === "downloading" || record.state === "paused" || record.state === "saving") {
       throw new Error("当前下载正在进行，暂时无法丢弃。");
     }
     if (record.state !== "failed") {
@@ -213,6 +264,8 @@ export class DownloadManager {
     this.touch(record);
     record.state = "saving";
     record.retryable = false;
+    record.canPause = false;
+    record.canResume = false;
     delete record.error;
     if (!this.publish(record)) {
       record.state = "failed";

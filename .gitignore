@@ -1,4 +1,10 @@
 .DS_Store
+/work/
+/Profile/
+/Profile-downloads/
+/_migration_backup/
+/CUSTOM-BUILD.json
+/docs/superpowers/
 .claude
 node_modules
 dist

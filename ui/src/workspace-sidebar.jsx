@@ -5,6 +5,9 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   CircleAlert,
+  ChevronDown,
+  PanelsTopLeft,
+  Search,
   FileCode2,
   Folder,
   Globe2,
@@ -26,7 +29,6 @@ import {
   Trash2,
   UsersRound,
 } from "lucide-react";
-import logo from "./logo.png";
 import claudeLogo from "./claude-logo.svg";
 import { dropAfter, isClientProjectPath, moveItem, orderedProjects as sortProjects, projectAppearance, projectName } from "./workspace-state.mjs";
 import { ProjectAppearanceDialog, ProjectIcon } from "./project-appearance";
@@ -240,9 +242,7 @@ export function WorkspaceSidebar({
   busy,
   ready,
   running,
-  runtimeLabel,
-  network,
-  onHome,
+  onHome, onJump,
   onOpenProject,
   onProjectSelect,
   onProjectReorder,
@@ -276,12 +276,12 @@ export function WorkspaceSidebar({
   onSettings,
   onAccountConfirm,
   onAccountStatus,
-  onSafety,
   onCollapse,
-  updateAction,
+  collapsedSidebar, backgroundTasks, websiteAvailable, websiteEnabled, onWebsiteSSH,
 }) {
   const tr = useTranslation();
   const ssh = useSSHNavigation();
+  const [moreOpen, setMoreOpen] = useState(false);
   const [collapsed, setCollapsed] = useState({});
   const [allSessionsShown, setAllSessionsShown] = useState({});
   const [projectMenu, setProjectMenu] = useState(null);
@@ -345,8 +345,6 @@ export function WorkspaceSidebar({
     if (activeWorkspace)
       setCollapsed((previous) => ({ ...previous, [activeWorkspace]: false }));
   }, [active, activeWorkspace]);
-  if (ssh?.expanded) return null;
-  const healthy = ready && network.mode === "open";
   // Terminals whose project was removed still count toward the host limit and must stay closable.
   const otherTerminals = projectSessionRows(unassignedTerminalTabs(tabs, projects, projectGroups), [], saved, undefined, sessionBaseline.current);
   const mainSidebar = (
@@ -356,12 +354,12 @@ export function WorkspaceSidebar({
           type="button"
           className={`sidebar-brand ${home ? "selected" : ""}`}
           onClick={onHome}
-          aria-label={tr("工作台")}
-          aria-current={home ? "page" : undefined}
+          aria-label="Claude-Cage"
           title={tr("工作台")}
         >
-          <img className="brand-logo" src={logo} alt="" />
-          <span>Cage</span>
+          <svg className="studio-brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="currentColor"/>
+            <path d="M7.5 18.5V11a4.5 4.5 0 0 1 9 0v7.5M6 18.5h12M10.5 6.8v11.7M13.5 6.8v11.7M12 6.5V5" fill="none" stroke="var(--studio-brand-bars)" strokeWidth="1.5" strokeLinecap="round"/></svg>
+          <span>Claude-Cage</span>
         </button>
         <button
           className="icon-button"
@@ -372,8 +370,11 @@ export function WorkspaceSidebar({
           <PanelLeftClose size={17} />
         </button>
       </div>
+      <button className="studio-search" onClick={onJump}><Search size={15}/><span>{tr("搜索或跳转")}</span><kbd>{shortcut("⌘K")}</kbd></button>
       <nav className="sidebar-navigation" aria-label={tr("主导航")}>
-        {ssh && <button className="sidebar-link ssh-navigation" onClick={ssh.open} aria-label={tr("SSH 主机")}><Server size={17} />SSH</button>}
+        <button className={`sidebar-link ${home ? "selected" : ""}`} onClick={onHome} aria-current={home ? "page" : undefined}>
+          <PanelsTopLeft size={16}/>{tr("工作台")}
+        </button>
         <div className={`sidebar-browser-row ${!desktopOpen && !home && tabs.some((tab) => tab.id === active && tab.kind !== "terminal") ? "selected" : ""}`}>
           <button
             className="sidebar-link"
@@ -432,28 +433,6 @@ export function WorkspaceSidebar({
             )}
           </div>
         )}
-        <button className={`sidebar-link ${claudeAccountsOpen ? "selected" : ""}`} onClick={onClaudeAccounts}
-          aria-current={claudeAccountsOpen ? "page" : undefined}>
-          <UsersRound size={17} />{tr("Claude 账号管理")}
-        </button>
-        {(plugins || onTailscale) && (
-          <>
-            <div className="sidebar-nav-divider" aria-hidden="true" />
-            {plugins && <HostPluginsNav open={plugins.open} onOpen={plugins.onOpen} />}
-            {onTailscale && <button className={`sidebar-link ${tailscaleOpen ? "selected" : ""}`} aria-current={tailscaleOpen ? "page" : undefined} onClick={onTailscale} aria-label={tr("打开 Tailscale")}><Network size={17} />Tailscale</button>}
-            {plugins?.pages?.length > 0 && (
-              <PluginPagesNav
-                pages={plugins.pages}
-                selected={plugins.pageOpen}
-                floatingOpen={plugins.floatingOpen}
-                desktopRunning={plugins.desktopRunning}
-                disabled={!running}
-                onOpen={plugins.onView}
-                onDesktopStop={plugins.onDesktopStop}
-              />
-            )}
-          </>
-        )}
       </nav>
       <div className="sidebar-scroll" ref={scroll}>
         <div className="sidebar-section-heading">
@@ -510,7 +489,7 @@ export function WorkspaceSidebar({
             sessions.filter(session => folders.includes(session.workspace)), saved, saved.sessionOrder?.[path], sessionBaseline.current);
           const rowMetadata = { ...saved };
           for (const row of rows) rowMetadata[row.id] = { ...saved[row.id], pinned: row.sessionPinned };
-          const expanded = !collapsed[path];
+          const expanded = collapsed[path] === false || (collapsed[path] === undefined && !home);
           const showAllSessions = Boolean(allSessionsShown[path]);
           const visibleRows = previewSessionRows(rows, active, showAllSessions);
           return (
@@ -709,16 +688,45 @@ export function WorkspaceSidebar({
         {!projects.length && (
           <p className="sidebar-empty">{tr("打开本地文件夹开始工作")}</p>
         )}
+        <div className="studio-tools">
+          <button className="sidebar-link" aria-expanded={moreOpen} aria-controls="studio-more-tools" onClick={() => setMoreOpen(open => !open)}>
+            <MoreHorizontal size={17}/>{tr("更多工具")}<ChevronDown className="studio-disclosure" size={14}/>
+          </button>
+          <nav id="studio-more-tools" hidden={!moreOpen} aria-label={tr("更多工具")}>
+            {ssh && <button className="sidebar-link ssh-navigation" onClick={ssh.open}><Server size={16}/>{tr("远程工作环境（SSH）")}</button>}
+        <button className={`sidebar-link ${claudeAccountsOpen ? "selected" : ""}`} onClick={onClaudeAccounts}
+          aria-current={claudeAccountsOpen ? "page" : undefined}>
+          <UsersRound size={17} />{tr("Claude 账号管理")}
+        </button>
+        {(plugins || onTailscale) && (
+          <>
+            {plugins && <HostPluginsNav open={plugins.open} onOpen={plugins.onOpen} />}
+            {onTailscale && <button className={`sidebar-link ${tailscaleOpen ? "selected" : ""}`} aria-current={tailscaleOpen ? "page" : undefined} onClick={onTailscale} aria-label={tr("打开 Tailscale")}><Network size={17} />Tailscale</button>}
+            {plugins?.pages?.length > 0 && (
+              <PluginPagesNav
+                pages={plugins.pages}
+                selected={plugins.pageOpen}
+                floatingOpen={plugins.floatingOpen}
+                desktopRunning={plugins.desktopRunning}
+                disabled={!running}
+                onOpen={plugins.onView}
+                onDesktopStop={plugins.onDesktopStop}
+              />
+            )}
+          </>
+        )}
+          </nav>
+        </div>
       </div>
       <div className="sidebar-bottom">
-        <button className="sidebar-status" onClick={onSafety}>
-          <i className={`status-dot ${network.mode}`} />
-          <span>{healthy ? tr("环境运行正常") : runtimeLabel}</span>
-        </button>
-        <div className="sidebar-footer-actions">
+        {backgroundTasks}
+        {websiteAvailable && <button className="sidebar-link" onClick={onWebsiteSSH} disabled={!websiteEnabled}
+          title={websiteEnabled ? tr("网站 SSH") : tr("打开项目并启动环境后可用")}>
+          <SquareTerminal size={17}/>{tr("网站 SSH")}
+        </button>}
+        <div className="studio-settings-row">
+          <button className="sidebar-link" title={`${tr("设置")} ${shortcut("⌘,")}`} onClick={() => onSettings("network")}><Settings size={17}/>{tr("设置")}</button>
           <AccountMenu onSettings={onSettings} onConfirm={onAccountConfirm} onStatus={onAccountStatus} busy={busy} />
-          <button className="icon-button" aria-label={tr("设置")} title={`${tr("设置")} ${shortcut("⌘,")}`} onClick={() => onSettings("keyboard")}><Settings size={17} /></button>
-          {updateAction}
         </div>
       </div>
     </aside>
@@ -741,7 +749,7 @@ export function WorkspaceSidebar({
     />
   ) : null;
   return (
-    <div className="workspace-sidebar-stack">
+    <div className="workspace-sidebar-stack" hidden={collapsedSidebar || ssh?.expanded}>
       {mainSidebar}
       {activeProjectMenu}
       {appearanceFor && onProjectAppearance && projects.includes(appearanceFor) && createPortal(

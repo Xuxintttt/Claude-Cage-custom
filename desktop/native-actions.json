@@ -34,7 +34,13 @@
     "shareLocalProject",
     "showNotification",
     "uploadHostFiles",
-    "workbenchReady"
+    "workbenchReady",
+    "websiteSsh"
   ],
-  "unsupported": {}
+  "unsupported": {
+    "websiteSsh": {
+      "macos": "The custom Windows website SSH dialog uses Windows OpenSSH trusted host keys.",
+      "linux": "The custom Windows website SSH dialog uses Windows OpenSSH trusted host keys."
+    }
+  }
 }

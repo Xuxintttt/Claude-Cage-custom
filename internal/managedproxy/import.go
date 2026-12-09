@@ -96,6 +96,9 @@ func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGrou
 		// Canonicalize only fields Cage reads or rewrites. Protocol parameters
 		// and opaque maps such as HTTP headers belong to the bundled core.
 		keyErrors[i] = normalizeImportKeys(p, "name", "type", "server", "udp", "dialer-proxy")
+		if keyErrors[i] == nil && p["type"] == "ssh" {
+			keyErrors[i] = normalizeSSHModeConfig(p, false)
+		}
 		name, _ := p["name"].(string)
 		counts[name]++
 	}

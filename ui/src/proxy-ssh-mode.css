@@ -1,0 +1,14 @@
+.proxy-ssh-editor { margin: 16px 0; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
+.proxy-ssh-editor-heading, .proxy-ssh-editor-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.proxy-ssh-editor-heading h4 { margin: 0; }
+.proxy-ssh-editor-heading label { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.proxy-ssh-editor-heading select { max-width: min(320px, 60vw); }
+.proxy-ssh-editor fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; border: 0; padding: 12px 0; margin: 0; }
+.proxy-ssh-editor legend { padding-top: 12px; font-size: 12px; color: var(--muted); }
+.proxy-ssh-option { display: flex; align-items: flex-start; gap: 9px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; cursor: pointer; }
+.proxy-ssh-option:has(input:checked) { border-color: var(--accent); background: var(--hover); }
+.proxy-ssh-option input { flex: none; width: auto; margin: 3px 0 0; }
+.proxy-ssh-option strong, .proxy-ssh-option small { display: block; }
+.proxy-ssh-option small, .proxy-ssh-editor > small, .proxy-ssh-editor-actions p { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.proxy-ssh-editor-actions > div { display: flex; gap: 8px; }
+@media (max-width: 600px) { .proxy-ssh-editor fieldset { grid-template-columns: 1fr; } .proxy-ssh-editor-heading label { width: 100%; } .proxy-ssh-editor-heading select { flex: 1; max-width: 100%; min-width: 0; } }

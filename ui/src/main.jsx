@@ -2,7 +2,7 @@ import { TerminalSplitView } from "./terminal-split-view";
 import { adjacentTerminal, containsPane, resizeTerminalSplit, splitTerminal } from "./terminal-splits.mjs";
 import { canPlaceTerminalSplit, terminalLayoutScope } from "./workspace-layout-state.mjs";
 import { savedLayoutTab, useWorkspaceLayout } from "./workspace-layout.js";
-import { isMac, shortcut } from "./platform.mjs";
+import { isMac, isWindows, shortcut } from "./platform.mjs";
 import { resolveWorkbenchShortcut } from "./workbench-shortcuts.mjs";
 import {
   DEFAULT_SIDEBAR_WIDTH,
@@ -12,7 +12,9 @@ import {
   maxSidebarWidth,
   nextSidebarWidth,
 } from "./sidebar-width.mjs";
-import logo from "./logo.png";
+import { WorkbenchHome, WorkbenchJump } from "./workbench-home";
+import { BackgroundTasks } from "./background-tasks.jsx";
+import "./workbench-studio.css";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Clock3,
@@ -89,7 +91,7 @@ import { SafetyChecklistContext, SafetyMessage } from "./safety-message";
 import { networkState, isGuestLocalURL } from "./safety-state.mjs";
 import { needsProxySetup } from "./onboarding-state.mjs";
 import { NetworkLatency } from "./network-latency";
-import { NetworkSpeed } from "./network-speed";
+import { NetworkSpeed, NetworkTrafficProvider } from "./network-speed";
 import { isWindowFocused, useWindowVisibility } from "./window-visibility";
 import {
   createNotificationDeduplicator,
@@ -97,7 +99,7 @@ import {
   dispatchDesktopNotification,
   normalizeNotificationPreferences,
 } from "./notifications.mjs";
-import { AppUpdateButton, AppUpdateDialog, useAppUpdates } from "./app-updates";
+import { AppUpdateDialog, useAppUpdates } from "./app-updates";
 import "./appearance.css";
 import { stopAndExit } from "./quit";
 import { useTranslation } from "./interface-language.mjs";
@@ -150,6 +152,11 @@ function App() {
   const [pluginDesktopStopped, setPluginDesktopStopped] = useState({});
   const [pluginDesktopSignal, setPluginDesktopSignal] = useState(0);
   const [terminalChoice, setTerminalChoice] = useState(null);
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [settingsTaskSlot, setSettingsTaskSlot] = useState(null);
+  const [websiteDraft, setWebsiteDraft] = useState(null);
+  const [websiteOpening, setWebsiteOpening] = useState(false);
+  const websiteRequest = useRef(false);
   const [openingSession, setOpeningSession] = useState("");
   const [sessionAccount, setSessionAccount] = useState(null);
   const [sessionOpenError, setSessionOpenError] = useState(null);
@@ -208,6 +215,7 @@ function App() {
     [fatal, setFatal] = useState(""),
     [connectionError, setConnectionError] = useState(""),
     [browserError, setBrowserError] = useState(""),
+    [downloadSnapshotAvailable, setDownloadSnapshotAvailable] = useState(false),
     [dialog, setDialog] = useState(null),
     [transfer, setTransfer] = useState(null),
     [details, setDetails] = useState(false),
@@ -230,6 +238,7 @@ function App() {
     window.addEventListener("storage", sync);
     return () => window.removeEventListener("storage", sync);
   }, [appearanceStorageKey]);
+  const observeProxy = useCallback(value => setProxy(previous => sameState(previous, value) ? previous : value), []);
   const shownSidebarWidth = clampSidebarWidth(sidebarWidth, viewportWidth);
   // Keep feedback continuous until polling observes the accepted start job.
   const clientStatus = serverStatus && { ...serverStatus, keyboard: clientKeyboard(serverStatus.keyboard) };
@@ -608,8 +617,43 @@ function App() {
     clipboardRef.current?.setVisible(windowVisible);
   }, [windowVisible]);
   const desktopFiles = useDesktopFiles(Boolean(status?.ready), notify, desktopOpen && !settingsOpen && !managementPage && !storageRecovery && windowVisible, windowVisible);
-  const downloads = [...(browser.downloads || []), ...desktopFiles.downloads];
+  const browserDownloads = (browser.downloads || []).map(item => ({
+    ...item, available: item.available !== false && downloadSnapshotAvailable && !browserError && !status?.environment_update_required,
+  }));
+  const downloads = [...browserDownloads, ...desktopFiles.downloads];
   useDownloadNotifications(downloads, notify, Boolean(browser.uploads?.length || desktopFiles.uploads.length));
+  const refreshBackgroundTasks = async () => {
+    const capturedStatus = serverStatus;
+    const capturedBrowser = browserSnapshot.current;
+    const readSnapshot = async (path) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error(tr("任务刷新超时，请重试"))), 15000);
+      try { return await api(path, undefined, undefined, {}, { signal: controller.signal }); }
+      finally { clearTimeout(timer); }
+    };
+    const results = await Promise.allSettled([
+      readSnapshot("/status").then(value => {
+        // A regular poll may have delivered a newer job while this GET waited.
+        setStatus(previous => previous === capturedStatus ? value : previous);
+        setConnectionError("");
+      }).catch(error => { setConnectionError(error.message); throw error; }),
+      readSnapshot("/browser/tabs").then(value => {
+        // Keep newer SSE data and all current tabs/selection. Refreshing tasks
+        // only owns the download snapshot, never browser focus or navigation.
+        if (browserSnapshot.current === capturedBrowser) {
+          browserSnapshot.current = { ...capturedBrowser, downloads: value.downloads || [] };
+          setBrowser(previous => ({ ...previous, downloads: value.downloads || [] }));
+        }
+        setDownloadSnapshotAvailable(true);
+        setBrowserError("");
+      }).catch(error => { setDownloadSnapshotAvailable(false); throw error; }),
+      desktopFiles.refresh(),
+    ]);
+    const sources = [tr("环境任务"), tr("浏览器下载"), tr("应用保存")];
+    const failures = results.flatMap((result, index) => result.status === "rejected"
+      ? [`${sources[index]}：${result.reason?.message || tr("暂时无法取得状态")}`] : []);
+    if (failures.length) throw new Error(failures.join("；"));
+  };
   const refreshSettings = async () => {
     const results = await Promise.allSettled([api("/settings"), api("/proxy")]);
     if (results[0].status === "fulfilled") setSettings(results[0].value);
@@ -828,6 +872,61 @@ function App() {
       claudeProfiles.load();
     }
   };
+  const openWebsiteSSH = async () => {
+    if (websiteRequest.current || !running || busy || !workspace || isRemoteClient()) return;
+    websiteRequest.current = true;
+    setWebsiteOpening(true);
+    const connection = getClientContext().connection_id;
+    try {
+      const result = await native("websiteSsh");
+      if (result?.canceled) return;
+      if (typeof result?.command !== "string" || !result.command.trim() ||
+          Array.from(result.command).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
+        throw new Error(tr("网站 SSH 命令无效"));
+      }
+      if (getClientContext().connection_id !== connection || layoutScopeRef.current !== layoutScope) return;
+      const shell = await api("/terminals", { workspace, kind: "shell" });
+      if (getClientContext().connection_id !== connection || layoutScopeRef.current !== layoutScope) return;
+      showTerminal(shell);
+      setWebsiteDraft({ id: "terminal:" + shell.id, command: result.command, connection, scope: layoutScope });
+    } catch (error) { notify(error.message); }
+    finally { websiteRequest.current = false; setWebsiteOpening(false); }
+  };
+  useEffect(() => {
+    if (!websiteDraft) return;
+    const { id, command, connection, scope } = websiteDraft;
+    if (active !== id || showHome || settingsOpen || managementPage || desktopOpen || scope !== layoutScope ||
+        getClientContext().connection_id !== connection) {
+      setWebsiteDraft(null);
+      return;
+    }
+    const container = workspaceBox.current;
+    if (!container) return;
+    // Deliver only to the new, focused shell once xterm has finished restoring its screen.
+    const paste = () => {
+      const pane = container.querySelector(`[data-terminal-pane="${CSS.escape(id)}"][data-focused="true"]:not([hidden])`);
+      const input = pane?.querySelector(".terminal-view:not(.concealed) .terminal-host:not(.terminal-preparing) .xterm-helper-textarea");
+      if (!input || !input.getClientRects().length || pane.closest("[inert]") || getClientContext().connection_id !== connection) return;
+      observer.disconnect();
+      clearTimeout(timer);
+      setWebsiteDraft(null);
+      input.focus({ preventScroll:true });
+      if (document.activeElement !== input) return;
+      const data = new DataTransfer();
+      data.setData("text/plain", command);
+      input.dispatchEvent(new ClipboardEvent("paste", {bubbles:true, cancelable:true, clipboardData:data}));
+    };
+    const observer = new MutationObserver(paste);
+    const timer = setTimeout(() => {
+      observer.disconnect();
+      setWebsiteDraft(null);
+      notify(tr("终端尚未就绪，请重试网站 SSH"));
+    }, 20000);
+    observer.observe(container, {attributes:true, childList:true, subtree:true});
+    paste();
+    return () => { observer.disconnect(); clearTimeout(timer); };
+  }, [websiteDraft, active, showHome, settingsOpen, managementPage, desktopOpen, layoutScope]);
+
   const openAccountBrowser = async (profile) => {
     const entry = profile.account_id ? profile : profile.browser_profile
       ? { ...profile, id: profile.desktop_instance_id, account_id: profile.id }
@@ -1099,6 +1198,10 @@ function App() {
           await refreshSettings();
           if (next.job.error) notify(next.job.error);
         }
+        if (!next.ready || next.environment_update_required) {
+          setDownloadSnapshotAvailable(false);
+          browserStreamReady.current = false;
+        }
         if (next.ready) {
           const receivedScope = terminalLayoutScope(next, clientStorageKey("cage-terminal-splits"));
           const listRevision = terminalListRevision.current;
@@ -1108,7 +1211,10 @@ function App() {
               if (live) setBrowserError("");
               return result;
             }).catch(error => {
-              if (live) setBrowserError(error.message);
+              if (live) {
+                setBrowserError(error.message);
+                setDownloadSnapshotAvailable(false);
+              }
               return null;
             }) : null,
             api("/terminals"),
@@ -1133,6 +1239,7 @@ function App() {
             return;
           }
           browserSnapshot.current = b;
+          if (browserResult) setDownloadSnapshotAvailable(true);
           setBrowser((previous) => (sameState(previous, b) ? previous : b));
           const logins = t.filter(item => item.background_login);
           const enrollment = accountLogin.current
@@ -1219,7 +1326,11 @@ function App() {
           initialized.current = true;
         }
       } catch (e) {
-        if (live) setConnectionError(e.message);
+        if (live) {
+          setConnectionError(e.message);
+          setDownloadSnapshotAvailable(false);
+          browserStreamReady.current = false;
+        }
       } finally {
         polling = false;
         if (live)
@@ -1409,10 +1520,14 @@ function App() {
         desktopUpdatePromptingRef.current = false;
       });
     });
-    stream.onopen = () => { browserStreamReady.current = true; };
-    stream.onerror = () => { browserStreamReady.current = false; };
+    stream.onerror = () => {
+      browserStreamReady.current = false;
+      setDownloadSnapshotAvailable(false);
+    };
     stream.onmessage = (event) => {
       const b = JSON.parse(event.data);
+      browserStreamReady.current = true;
+      setDownloadSnapshotAvailable(true);
       setBrowserError("");
       if (b.desktopFocus === true) {
         const currentDesktops = notificationViewRef.current.accountDesktops;
@@ -1530,7 +1645,7 @@ function App() {
         inBrowserDialog: Boolean(document.querySelector("[data-browser-dialog]")),
         hasDialog: Boolean(dialog),
         hasModal: Boolean(
-          settingsOpen ||
+          document.querySelector('[role="dialog"]') || settingsOpen || jumpOpen ||
           managementPage ||
           transfer ||
           details ||
@@ -1558,6 +1673,12 @@ function App() {
         event.preventDefault();
         event.stopImmediatePropagation();
         void finishDialog(false);
+        return;
+      }
+      if (intent.type === "quick-jump") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setJumpOpen(true);
         return;
       }
       if (intent.type === "open-settings") {
@@ -2052,6 +2173,24 @@ function App() {
         {dialogs}
       </>
     );
+  const openWorkbenchDesktop = async () => {
+    const catalog = accountDesktops.catalog || await accountDesktops.refresh(true);
+    const target = fallbackDesktopInstance(catalog);
+    if (target) {
+      void accountDesktops.act(target, "start");
+      return;
+    }
+    if (catalog?.default_removed) return;
+    accountDesktops.clear();
+    setManagementPage("");
+    setHome(false);
+    setDesktopOpen(true);
+  };
+  const goHome = () => { setManagementPage(""); setDesktopOpen(false); setHome(true); };
+  const openWorkbenchProject = path => {
+    setSelectedProject(path);
+    if (status.ready) void openEditor(path); else setProjectDialog({ path, mode:"edit" });
+  };
   const currentSidebarMax = maxSidebarWidth(typeof window !== "undefined" ? window.innerWidth : 0);
   const startSidebarResize = (event) => {
     if (event.button !== 0) return;
@@ -2103,14 +2242,15 @@ function App() {
   };
   return (
     <SafetyChecklistContext.Provider value={() => setSafetyOpen(true)}>
-    <div className={`app ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+    <NetworkTrafficProvider enabled={running && !busy && !connectionError && windowVisible}
+      scope={`${clientConnectionId}:${layoutScope}:${proxy?.selected}:${proxy?.revision}`}>
+    <div className={`app studio-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <div
         className={`workbench-shell ${sidebarResizing ? "sidebar-resizing" : ""}`}
         style={sidebarWidth === DEFAULT_SIDEBAR_WIDTH ? undefined : { "--sidebar-width": `${shownSidebarWidth}px` }}
         inert={settingsOpen || undefined}
       >
-        {!sidebarCollapsed && (
-          <>
+        <>
           <WorkspaceSidebar
             onClaudeAccounts={() => setManagementPage("claude-accounts")}
             claudeAccountsOpen={managementPage === "claude-accounts"}
@@ -2120,7 +2260,14 @@ function App() {
               pages, pageOpen: managementPage === "plugin-view" ? pluginView : "",
               floatingOpen: floatingPages.map(page => page.key), onView: openPluginView,
               desktopRunning: pluginDesktopRunning, onDesktopStop: stopPluginDesktopApp } : null}
-            updateAction={<AppUpdateButton updates={appUpdates} />}
+            collapsedSidebar={sidebarCollapsed}
+            websiteAvailable={isWindows && nativeAvailable() && !isRemoteClient()}
+            websiteEnabled={running && !busy && !storageRecovery && !connectionError && workspace && !websiteOpening && !websiteDraft}
+            onWebsiteSSH={openWebsiteSSH}
+            backgroundTasks={<BackgroundTasks portalTarget={settingsOpen ? settingsTaskSlot : null} downloads={downloads} job={status.job} ready={status.ready}
+              downloadsAvailable={status.ready && !connectionError}
+              controllerAvailable={!connectionError} onRefresh={refreshBackgroundTasks}
+              onStatus={notify} onJobOpen={() => setDetails(true)} />}
             workspace={selectedProject || status.workspace}
             projects={projects}
             projectGroups={groups}
@@ -2150,7 +2297,8 @@ function App() {
             running={running}
             runtimeLabel={runtimeLabel}
             network={network}
-            onHome={() => { setManagementPage(""); setDesktopOpen(false); setHome(true); }}
+            onHome={goHome}
+            onJump={() => setJumpOpen(true)}
             onOpenProject={(path = "") => setProjectDialog({ path })}
             onSelect={select}
             onClose={closeTab}
@@ -2182,19 +2330,7 @@ function App() {
             onDefaultDesktopStop={stopDefaultDesktop}
             accountDesktops={status.account_desktops_supported ? accountDesktops : null}
             onDesktopRename={(desktop) => setRename({ id: desktop.id, title: desktop.label || "", desktop: true })}
-            onClaudeDesktop={async () => {
-              const catalog = accountDesktops.catalog || await accountDesktops.refresh(true);
-              const target = fallbackDesktopInstance(catalog);
-              if (target) {
-                void accountDesktops.act(target, "start");
-                return;
-              }
-              if (catalog?.default_removed) return;
-              accountDesktops.clear();
-              setManagementPage("");
-              setHome(false);
-              setDesktopOpen(true);
-            }}
+            onClaudeDesktop={openWorkbenchDesktop}
             onEditor={openEditor}
             onSettings={openSettings}
             onAccountConfirm={confirm}
@@ -2204,7 +2340,7 @@ function App() {
               persist("cage-sidebar-collapsed", true, setSidebarCollapsed)
             }
           />
-          <div
+          {!sidebarCollapsed && <div
             className="sidebar-resize-handle"
             role="separator"
             tabIndex={0}
@@ -2219,16 +2355,9 @@ function App() {
             onPointerCancel={finishSidebarResize}
             onDoubleClick={resetSidebarWidth}
             onKeyDown={onSidebarResizeKeyDown}
-          />
-          </>
-        )}
+          />}
+        </>
         <div className="workbench-main">
-          {!managementPage && showHome && (sidebarCollapsed || busy) && (
-            <div className="home-floating-chrome">
-              {sidebarButton()}
-              {busy && <div className="progress-line" />}
-            </div>
-          )}
           {shouldShowBrowserError({ browserError, browserVisible, managementPage, running, connectionError }) && <div className="connection-banner" role="status">
             <span>{tr("客机浏览器暂时无法连接。")}{browserError}</span>
             <button onClick={() => refreshStatus.current?.()}>{tr("重试")}</button>
@@ -2397,98 +2526,19 @@ function App() {
               </>
             )}
             {showHome && (
-              <div className="welcome">
-                <div className="welcome-content">
-                  <img className="welcome-logo" src={logo} alt="Cage" />
-                  {storageRecovery ? <>
-                    <h1>{tr("环境存储需要恢复")}</h1>
-                    <p className="welcome-subtitle"><SafetyMessage message={status.storage_recovery.error} /></p>
-                    <p className="field-help">{tr("在设置中恢复环境存储后，再启动浏览器和终端。诊断包可以从同一页面导出。")}</p>
-                    <button className="primary" onClick={() => openSettings("project")}>{tr("恢复环境存储")}</button>
-                  </> : status.storage_missing && status.local_vm_storage && !isRemoteClient() ? <>
-                    <h1>{tr("环境目录已不存在")}</h1>
-                    <p className="welcome-subtitle">{tr("这台电脑上的登录状态还在。请选择一个还在的本地文件夹，Cage 会在那里重新创建环境。原来的环境数据无法恢复。")}</p>
-                    <EnvironmentStorage status={status} onConfirm={confirm} />
-                  </> : setupProgress ? <>
-                    <h1>{status.job.error ? tr("环境安装未完成") : tr("正在安装 Cage 环境")}</h1>
-                    <SetupProgress job={status.job} onDetails={() => setDetails(true)}
-                      onStop={stop} onRetry={() => startEnvironment(status.job.kind === "guest-install" ? { guest_system: status.job.setup_progress.system } : {})} disconnected={Boolean(connectionError)} />
-                  </> : <>
-                  <h1>
-                    {busy
-                      ? status.job.kind === "stop"
-                        ? tr("正在停止 Cage 环境")
-                        : status.job.kind === "storage"
-                          ? tr("正在调整环境存储")
-                        : status.job.kind === "project"
-                          ? tr("正在打开项目")
-                          : tr("正在准备 Cage 环境")
-                      : running
-                        ? !status.ready
-                          ? tr("Cage 环境正在连接")
-                          : tr("Cage 环境已就绪")
-                        : setupProxy
-                          ? tr("为 Claude 准备独立工作区")
-                          : "Claude Cage"}
-                  </h1>
-                  {/* One line under the title holds the job or connection
-                      state, or else the steps while the environment is
-                      stopped, so starting does not move the card. */}
-                  <div className="welcome-status">
-                  {busy || (running && (!status.ready || network.mode !== "open")) ? (
-                    <p className="welcome-subtitle">
-                      <SafetyMessage message={busy
-                        ? localizeBackendMessage(status.job.message, tr)
-                        : !status.ready
-                          ? status.environment_update_error || "浏览器连接尚未就绪，可以恢复连接或继续使用终端。"
-                          : status.network_interruption && !status.network_paused
-                            ? interruptionReason(status.network_interruption, tr)
-                            : tr("{0}。终端与本地文件仍可使用。", tr(network.label))} />
-                    </p>
-                  ) : !running && (setupProxy || !projects.length) && (
-                    <ol className="onboarding-steps" aria-label={tr("开始使用 Cage")}>
-                      {["配置代理", "启动环境", "开始工作"].map(
-                        (label, index) => (
-                          <li
-                            key={label}
-                            aria-current={
-                              index === (setupProxy ? 0 : 1)
-                                ? "step"
-                                : undefined
-                            }
-                          >
-                            <span>{index + 1}</span>
-                            {tr(label)}
-                          </li>
-                        ),
-                      )}
-                    </ol>
-                  )}
-                  </div>
-                  <div className="start-project-box">
-                    <div className="start-project-row">
-                      <div className="environment-summary">
-                        <span className="environment-shield-badge" aria-hidden="true">
-                          <EnvironmentShield
-                            healthy={status.ready && network.mode === "open"}
-                            size={20}
-                          />
-                        </span>
-                        <span className="environment-summary-copy">
-                          <strong>{tr("Cage 隔离环境")}</strong>
-                          <small className="environment-status-line">
-                            <i className={`status-dot ${network.mode}`} />
-                            {busy
-                              ? runtimeLabel
-                              : running
-                                ? tr(network.label)
-                                : setupProxy
-                                  ? tr("等待配置代理")
-                                  : tr("环境已停止")}
-                          </small>
-                        </span>
-                      </div>
-                      <button
+              <WorkbenchHome status={status} remote={isRemoteClient()} runtimeLabel={runtimeLabel} network={network} proxy={proxy}
+                visible={windowVisible && !settingsOpen && !managementPage && !connectionError}
+                onDesktop={accountDesktops.catalog?.default_removed && !fallbackDesktopInstance(accountDesktops.catalog) ? undefined : openWorkbenchDesktop}
+                system={typeof status.guest_system === "string" ? status.guest_system.replace(/^debian-/, "Debian ").replace(/^ubuntu-/, "Ubuntu ")
+                  : running && status.local_vm_storage && !status.guest_system_error ? "Debian 13" : ""}
+                sidebarButton={sidebarButton()} onNetwork={() => openSettings("network")}
+                groups={groups} order={savedProjectOrder[tabLayoutKey] || []} pins={savedProjectPins[tabLayoutKey] || []}
+                appearances={savedProjectAppearance[tabLayoutKey] || {}} busy={busy || storageRecovery}
+                onAdd={() => setProjectDialog({path:""})} onProject={openWorkbenchProject}
+                sessions={cliSessions.sessions} tabs={displayTabs} metadata={metadata}
+                openingSession={openingSession} sessionError={sessionOpenError?.message || cliSessions.error}
+                onSession={openSessionTerminal} onTab={select}
+                primaryAction={!storageRecovery && !(status.storage_missing && status.local_vm_storage && !isRemoteClient()) && !setupProgress && (<><button
                         className="primary"
                         ref={showHome ? terminalTrigger : undefined}
                         data-terminal-location="start"
@@ -2528,10 +2578,52 @@ function App() {
                                 ? tr("打开项目")
                                 : tr("新建终端")}
                       </button>
-                    </div>
+                  {terminalMenuAt("start")}</>)}
+              >
+                  {storageRecovery ? <>
+                    <h1>{tr("环境存储需要恢复")}</h1>
+                    <p className="welcome-subtitle"><SafetyMessage message={status.storage_recovery.error} /></p>
+                    <p className="field-help">{tr("在设置中恢复环境存储后，再启动浏览器和终端。诊断包可以从同一页面导出。")}</p>
+                    <button className="primary" onClick={() => openSettings("project")}>{tr("恢复环境存储")}</button>
+                  </> : status.storage_missing && status.local_vm_storage && !isRemoteClient() ? <>
+                    <h1>{tr("环境目录已不存在")}</h1>
+                    <p className="welcome-subtitle">{tr("这台电脑上的登录状态还在。请选择一个还在的本地文件夹，Cage 会在那里重新创建环境。原来的环境数据无法恢复。")}</p>
+                    <EnvironmentStorage status={status} onConfirm={confirm} />
+                  </> : setupProgress ? <>
+                    <h1>{status.job.error ? tr("环境安装未完成") : tr("正在安装 Cage 环境")}</h1>
+                    <SetupProgress job={status.job} onDetails={() => setDetails(true)}
+                      onStop={stop} onRetry={() => startEnvironment(status.job.kind === "guest-install" ? { guest_system: status.job.setup_progress.system } : {})} disconnected={Boolean(connectionError)} />
+                  </> : <>
+                  {busy || (running && (!status.ready || network.mode !== "open")) ? (
+                    <p className="welcome-subtitle">
+                      <SafetyMessage message={busy
+                        ? localizeBackendMessage(status.job.message, tr)
+                        : !status.ready
+                          ? status.environment_update_error || "浏览器连接尚未就绪，可以恢复连接或继续使用终端。"
+                          : status.network_interruption && !status.network_paused
+                            ? interruptionReason(status.network_interruption, tr)
+                            : tr("{0}。终端与本地文件仍可使用。", tr(network.label))} />
+                    </p>
+                  ) : !running && (setupProxy || !projects.length) && (
+                    <ol className="onboarding-steps" aria-label={tr("开始使用 Cage")}>
+                      {["配置代理", "启动环境", "开始工作"].map(
+                        (label, index) => (
+                          <li
+                            key={label}
+                            aria-current={
+                              index === (setupProxy ? 0 : 1)
+                                ? "step"
+                                : undefined
+                            }
+                          >
+                            <span>{index + 1}</span>
+                            {tr(label)}
+                          </li>
+                        ),
+                      )}
+                    </ol>
+                  )}
                     {!busy && !running && !account?.guest_system && status.local_vm_storage && !isRemoteClient() && <GuestSystemPicker system={guestSystem} onChange={setGuestSystem} />}
-                    {terminalMenuAt("start")}
-                  </div>
                   </>}
                   {status.project_error && (
                     <div className="start-error" role="alert">
@@ -2598,15 +2690,13 @@ function App() {
                       {tr("查看操作详情")}
                     </button>
                   )}
-                </div>
-              </div>
+              </WorkbenchHome>
             )}
           </main>
           <footer className="status-bar">
             {sidebarCollapsed && (pluginDesktopOpen || (!managementPage && desktopOpen && !storageRecovery)) && (
               <span className="desktop-sidebar-reveal" title={tr("展开侧栏")}>{sidebarButton()}</span>
             )}
-            {sidebarCollapsed && <AppUpdateButton updates={appUpdates} />}
             <button onClick={() => setSafetyOpen(true)} title={tr("网络与隔离检查")}>
               <EnvironmentShield
                 size={14}
@@ -2639,13 +2729,11 @@ function App() {
             <NetworkLatency
               key={`${proxy?.selected}:${proxy?.revision}:${running}:${busy}:${Boolean(connectionError)}`}
               enabled={running && !busy && !connectionError}
+              onProxy={observeProxy}
               revision={proxy?.revision}
               selected={proxy?.selected}
             />
-            <NetworkSpeed
-              key={`speed:${proxy?.selected}:${proxy?.revision}:${running}:${busy}:${Boolean(connectionError)}`}
-              enabled={running && !busy && !connectionError && windowVisible}
-            />
+            <NetworkSpeed />
             {/* Messages sit in the free space and grow toward the start, so the
                 clock and controls after them keep their place as text changes. */}
             <span className="status-spacer">
@@ -2699,6 +2787,7 @@ function App() {
       <BrowserUploads requests={status.ready ? browser.uploads : []} onStatus={notify} />
       {settingsOpen && (
         <SettingsPanel
+          taskSlotRef={setSettingsTaskSlot}
           current={settings}
           status={status}
           workspace={workspace}
@@ -2926,11 +3015,22 @@ function App() {
           onConfirm={confirm}
         />
       )}
+      {jumpOpen && <WorkbenchJump groups={groups} sessions={cliSessions.sessions} tabs={displayTabs} metadata={metadata}
+        busy={busy || storageRecovery} ready={running} onClose={() => setJumpOpen(false)} onProject={openWorkbenchProject}
+        onSession={openSessionTerminal} onTab={select}
+        actions={[
+          {title:tr("工作台"),run:goHome},
+          {title:tr("浏览器"),disabled:!status.ready || busy,run:openBrowser},
+          {title:"Claude Desktop",disabled:!running || busy || storageRecovery,run:openWorkbenchDesktop},
+          {title:tr("网络设置"),run:()=>openSettings("network")},
+          {title:tr("Claude 账号管理"),run:()=>setManagementPage("claude-accounts")},
+        ]}/>}
       {dialogs}
       <HostApprovalOverlay
         connectionKey={`${getClientContext().mode}:${getClientContext().connection_id}:${getClientContext().connection?.state || ""}`}
       />
     </div>
+    </NetworkTrafficProvider>
     </SafetyChecklistContext.Provider>
   );
 }

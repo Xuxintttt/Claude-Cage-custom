@@ -174,3 +174,14 @@ test("a new control address reconnects without sending a ticket to the old origi
   await assert.rejects(api("/stop", {}), /地址已更新/);
   assert.deepEqual(actions, ["refreshSession", "reconnect"]);
 });
+
+test("the native website setup receives only its action and synchronously observes the user gesture", async t => {
+  let request;
+  nativeRuntime(t, () => { throw Error("unexpected request"); }, message => {
+    request = message;
+    return {canceled:true};
+  });
+  const dialog = native("websiteSsh", {untrusted:"ignored"});
+  assert.deepEqual(request, {action:"websiteSsh"});
+  assert.deepEqual(await dialog, {canceled:true});
+});

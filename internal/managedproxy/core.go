@@ -355,14 +355,76 @@ func Stop(profile string) error {
 	return nil
 }
 func Start(ctx context.Context, profile string, s Store) error {
+	return startCore(ctx, profile, s, false)
+}
+
+// StartApplied resumes the existing route without applying a node, allocating
+// a port, changing its generation, or rewriting its network configuration.
+// Configuration drift requires an explicit apply; it is never repaired here.
+func StartApplied(ctx context.Context, profile string, s Store) error {
+	return startCore(ctx, profile, s, true)
+}
+
+func prepareCoreConfig(profile string, s Store, name string, preserve bool) error {
+	b, err := s.Runtime(profile)
+	if err != nil {
+		return err
+	}
+	b, err = BindInterface(b, name)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(Dir(profile), "config.yaml")
+	if !preserve {
+		return Write(path, b)
+	}
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return errors.New("已应用的代理运行配置不是普通文件；外网保持关闭")
+	}
+	if err := host.CheckPrivateFile(path); err != nil {
+		return errors.New("已应用的代理运行配置权限不安全；外网保持关闭")
+	}
+	data, missing, err := readStore(profile)
+	if err != nil {
+		return err
+	}
+	current, err := parseStore(data, missing)
+	if err != nil {
+		return err
+	}
+	want, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	actual, err := json.Marshal(current)
+	if err != nil {
+		return err
+	}
+	if missing || s.Selected == "" || s.Revision == "" || !bytes.Equal(actual, want) {
+		return errors.New("已应用的代理节点配置发生变化，请核对后重新应用；外网保持关闭")
+	}
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		return errors.New("已应用的代理运行配置不可读取，请核对后重新应用；外网保持关闭")
+	}
+	if !bytes.Equal(existing, b) {
+		return errors.New("已应用的代理运行配置或出口网卡不一致，请核对后重新应用；外网保持关闭")
+	}
+	return nil
+}
+
+func startCore(ctx context.Context, profile string, s Store, preserve bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := s.Route(); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
-		return startWindowsCore(ctx, profile, s)
+		return startWindowsCore(ctx, profile, s, preserve)
 	}
 	if runtime.GOOS == "linux" {
-		return startLinuxCore(ctx, profile, s)
+		return startLinuxCore(ctx, profile, s, preserve)
 	}
 	if runtime.GOOS != "darwin" {
 		return errors.New("内置代理当前支持 macOS")
@@ -372,6 +434,11 @@ func Start(ctx context.Context, profile string, s Store) error {
 		return err
 	}
 	path := filepath.Join(Dir(profile), "config.yaml")
+	if preserve {
+		if err := prepareCoreConfig(profile, s, name, true); err != nil {
+			return err
+		}
+	}
 	if BindingMatches(path, name) && Running(ctx, profile, s) {
 		return nil
 	}
@@ -397,15 +464,7 @@ func Start(ctx context.Context, profile string, s Store) error {
 	if err = os.Chmod(filepath.Dir(Socket(profile)), 0700); err != nil {
 		return err
 	}
-	b, err := s.Runtime(profile)
-	if err != nil {
-		return err
-	}
-	b, err = BindInterface(b, name)
-	if err != nil {
-		return err
-	}
-	if err = Write(path, b); err != nil {
+	if err = prepareCoreConfig(profile, s, name, preserve); err != nil {
 		return err
 	}
 	_ = os.Remove(Socket(profile))
@@ -421,6 +480,9 @@ func Start(ctx context.Context, profile string, s Store) error {
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>%s</string><key>ProgramArguments</key><array><string>%s</string><string>log-relay</string><string>proxy</string></array><key>EnvironmentVariables</key><dict><key>HOME</key><string>%s</string><key>PATH</key><string>/usr/bin:/bin</string><key>CLAUDE_CAGE_CONFIG</key><string>%s</string></dict><key>RunAtLoad</key><true/></dict></plist>`, escape(label(profile)), escape(executable), escape(Dir(profile)), escape(configPath))
 
 	if err = Write(servicePath(profile), []byte(plist)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	bootstrap, kickstart := launchdStartArgs(os.Getuid(), label(profile), servicePath(profile))

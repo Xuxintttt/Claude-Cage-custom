@@ -36,7 +36,9 @@ test("failed saves persist and can be retried after controller restart", async t
   await completed(f.manager, id);
   assert.equal(f.manager.snapshot()[0].state, "failed");
   assert.equal(f.manager.snapshot()[0].retryable, true);
-  assert.equal(statSync(join(f.directory, "download-state.json")).mode & 0o777, 0o600);
+  // Node reports synthetic mode bits on Windows; the agent runs in Linux.
+  if (process.platform !== "win32") assert.equal(statSync(join(f.directory, "download-state.json")).mode & 0o777, 0o600);
+  else t.diagnostic("POSIX 0600 permission assertion applies to Linux guest execution only");
   const reopened = new DownloadManager(f.options);
   assert.equal(reopened.snapshot()[0].id, id);
   assert.equal(reopened.snapshot()[0].retryable, true);

@@ -59,6 +59,10 @@ type Store struct {
 	RouteHops    []RouteHop                   `json:"route_hops,omitempty"`
 	Sources      []Source                     `json:"sources"`
 	ExitPolicies map[string]exitpolicy.Policy `json:"exit_policies,omitempty"`
+	// Node IDs include source identity. Drafts never enter Runtime until the
+	// user explicitly applies the route; refresh retains settings for live SSH IDs.
+	SSHModeOverrides map[string]bool `json:"ssh_mode_overrides,omitempty"`
+	SSHModeDrafts    map[string]bool `json:"ssh_mode_drafts,omitempty"`
 	// GuestDNS and BootstrapDNS copy the Cage DNS settings when a route is
 	// applied, so a core restarted from this store keeps using them.
 	GuestDNS     []string `json:"guest_dns,omitempty"`
@@ -181,6 +185,15 @@ func parseStore(b []byte, missing bool) (Store, error) {
 	if record.AutoPort != nil {
 		record.Store.AutoPort = *record.AutoPort
 	}
+	for _, source := range record.Sources {
+		for _, node := range source.Nodes {
+			if node.Type == "ssh" {
+				if err := normalizeSSHModeConfig(node.Config, true); err != nil {
+					return record.Store, fmt.Errorf("Cage 代理配置中的 SSH 连接方式无效: %w", err)
+				}
+			}
+		}
+	}
 	return record.Store, nil
 }
 func Write(path string, data []byte) error {
@@ -264,7 +277,14 @@ func (s *Store) clearRoute() {
 	s.Selected, s.Chain, s.RouteHops = "", nil, nil
 }
 
-func (s *Store) importSource(name, rawURL string, data []byte, id string, interval int, usage string, dropRoute bool) (int, error) {
+func (s *Store) importSource(name, rawURL string, data []byte, id string, interval int, usage string, dropRoute bool) (pruned int, returned error) {
+	// Each successful replacement path below may retire SSH identities, including
+	// confirmed route removal. A rejected refresh must preserve all preferences.
+	defer func() {
+		if returned == nil {
+			s.PruneSSHModeSettings()
+		}
+	}()
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 100 {
 		return 0, errors.New("请填写 1–100 字节的来源名称")
@@ -493,6 +513,9 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 			config := make(map[string]any, len(n.Config))
 			for key, value := range n.Config {
 				config[key] = value
+			}
+			if n.Type == "ssh" {
+				config["client-per-connection"] = s.SSHMode(n, false) == "independent"
 			}
 			// Older stores may contain legacy headers accepted before normalization.
 			if err := normalizeWebSocket(config); err != nil {

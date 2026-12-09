@@ -35,7 +35,7 @@ export function useDownloadNotifications(
   useEffect(() => {
     for (const item of downloads) {
       if (
-        ["downloading", "saving"].includes(item.state) ||
+        ["awaiting_file", "downloading", "saving"].includes(item.state) ||
         (item.target === "desktop" &&
           Date.parse(item.startedAt) >= mountedAt.current)
       )
@@ -51,7 +51,7 @@ export function useDownloadNotifications(
         previous.current.get(item.id)?.state !== item.state
       ) {
         if (item.state === "downloading")
-          onStatus(translate("正在下载“{0}”，可在浏览器右上角的下载列表查看", item.name));
+          onStatus(translate("应用正在写入“{0}”，可在后台任务中查看", item.name));
         if (item.state === "saved")
           onStatus(translate("“{0}”已保存到下载暂存目录", item.name));
       }
@@ -89,35 +89,33 @@ export function useDesktopFiles(ready, onStatus, desktopVisible, windowVisible =
   const windowShown = useRef(windowVisible);
   windowShown.current = windowVisible;
   const wake = useRef(null);
+  const refreshSnapshot = useRef(null);
   useEffect(() => {
     // A request raised while hidden should not wait out the slow interval.
     if (windowVisible) wake.current?.();
   }, [windowVisible]);
-  const [files, setFiles] = useState({ uploads: [], downloads: [] });
+  const [files, setFiles] = useState({ connection, uploads: [], downloads: [] });
   const viewVisible = useRef(desktopVisible);
   viewVisible.current = desktopVisible;
   const status = useRef(onStatus);
   status.current = onStatus;
   useEffect(() => {
     if (!ready) {
-      setFiles({ uploads: [], downloads: [] });
+      setFiles(previous => ({ connection, uploads: [], downloads: previous.connection === connection
+        ? previous.downloads.map(item => ({ ...item, available: false })) : [] }));
       return;
     }
     let disposed = false,
       timer,
       failures = 0;
     const handled = new Set();
-    let polling = false;
-    const poll = async () => {
-      polling = true;
+    let inFlight = null, controller = null, handling = false;
+    // Native file dialogs can remain open indefinitely. Refresh confirms the
+    // backend snapshot independently, without waiting for a chooser to close.
+    const handleRequests = async (value) => {
+      if (handling || disposed) return;
+      handling = true;
       try {
-        const value = await api("/input/files/desktop/requests");
-        failures = 0;
-        if (!disposed)
-          setFiles({
-            uploads: value.uploads || [],
-            downloads: value.downloads || [],
-          });
         for (const request of value.uploads || []) {
           if (disposed || !viewVisible.current || !nativeAvailable()) break;
           if (request.directory || (request.kind && request.kind !== "chooser") || handled.has(request.id)) continue;
@@ -160,34 +158,75 @@ export function useDesktopFiles(ready, onStatus, desktopVisible, windowVisible =
             if (!disposed) status.current?.(error.message, "error");
           }
         }
-      } catch (error) {
+      } finally {
+        handling = false;
+      }
+    };
+    const poll = () => {
+      if (inFlight) return inFlight;
+      if (disposed) return Promise.reject(new Error(translate("任务连接已变更，请重新刷新")));
+      clearTimeout(timer);
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller?.abort(new Error(translate("应用保存任务刷新超时，请重试"))), 15000);
+      inFlight = api("/input/files/desktop/requests", undefined, undefined, {}, { signal: controller.signal }).then(value => {
+        if (disposed) throw new Error(translate("任务连接已变更，请重新刷新"));
+        failures = 0;
+        setFiles({ connection, uploads: value.uploads || [], downloads: value.downloads || [] });
+        void handleRequests(value).catch(error => {
+          if (!disposed) status.current?.(error.message, "error");
+        });
+        return value;
+      }).catch(error => {
         // Closing Desktop invalidates its outstanding file choosers.
         if (!disposed) {
-          setFiles((previous) => ({ ...previous, uploads: [] }));
+          setFiles(previous => ({
+            connection,
+            uploads: [],
+            downloads: previous.connection === connection ? previous.downloads.map(item => ({ ...item, available: false })) : [],
+          }));
           if (failures === 0 && error.status !== 409)
             status.current?.(error.message);
           failures++;
         }
-      }
-      polling = false;
-      if (!disposed) timer = setTimeout(poll, desktopFilesPollDelay(failures, windowShown.current));
+        throw error;
+      }).finally(() => {
+        clearTimeout(timeout);
+        controller = null;
+        inFlight = null;
+        if (!disposed) timer = setTimeout(() => void poll().catch(() => {}), desktopFilesPollDelay(failures, windowShown.current));
+      });
+      return inFlight;
     };
     wake.current = () => {
-      if (disposed || polling) return;
+      if (disposed || inFlight) return;
       clearTimeout(timer);
-      void poll();
+      void poll().catch(() => {});
     };
-    void poll();
+    refreshSnapshot.current = async () => {
+      // An action may have completed while a previous GET was in flight. A
+      // manual refresh must request a snapshot that starts after that action.
+      if (inFlight) await inFlight.catch(() => {});
+      return poll();
+    };
+    const refresh = () => wake.current?.();
+    window.addEventListener("cage-desktop-files-refresh", refresh);
+    void poll().catch(() => {});
     return () => {
       disposed = true;
+      window.removeEventListener("cage-desktop-files-refresh", refresh);
       wake.current = null;
+      refreshSnapshot.current = null;
+      controller?.abort(new Error(translate("任务连接已变更，请重新刷新")));
       clearTimeout(timer);
     };
   }, [ready, connection]);
-  return files;
+  return { ...(files.connection === connection ? files : { uploads: [], downloads: [] }), refresh: async () => {
+    if (!refreshSnapshot.current) throw new Error(translate("应用保存服务尚未就绪，保留上次状态"));
+    return refreshSnapshot.current();
+  } };
 }
 
-async function saveDownload(item) {
+export async function saveDownload(item) {
   if (!nativeAvailable()) {
     const link = document.createElement("a");
     link.href = runtimeURL(
@@ -299,10 +338,12 @@ export function BrowserDownloads({
       items.push({ ...item, localSaved: true, state: "saved" });
   const failed = items.some((item) => item.state === "failed" || item.openError);
   const labels = {
+    awaiting_file: "等待应用写入文件",
     downloading: "正在下载",
+    paused: "已暂停",
     saving: remote ? "正在保存到云端" : "正在保存到本机",
     saved: remote ? "已保存到云端" : "已保存到本机",
-    failed: "保存失败",
+    failed: "下载或保存失败",
     canceled: "下载已取消",
   };
   return (

@@ -51,6 +51,7 @@ type proxyInput struct {
 	Port         int                     `json:"port"`
 	Server       string                  `json:"server"`
 	ServerPort   int                     `json:"server_port"`
+	SSHMode      string                  `json:"ssh_mode"`
 	// Action may repeat the operation named by the request path, which
 	// scripted callers tend to send (#763); a different value is rejected.
 	Action string `json:"action"`
@@ -78,12 +79,26 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	_, appliedErr := managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
+	active := appliedErr == nil
+	running := managedproxy.Running(ctx, s.profile, p)
+	var runtimeSSHModes map[string]string
+	if active && running {
+		runtimeSSHModes = managedproxy.RuntimeSSHModes(s.profile)
+	}
 	blocked := p.BlockedNodes()
 	sources := []any{}
 	for _, src := range p.Sources {
 		nodes := []any{}
 		for _, n := range src.Nodes {
 			node := map[string]any{"id": n.ID, "name": n.Name, "type": n.Type}
+			if n.Type == "ssh" {
+				node["ssh_mode"] = p.SSHMode(n, true)
+				node["ssh_mode_applied"] = runtimeSSHModes[n.ID]
+				node["ssh_mode_pending"] = p.SSHModePending(n)
+			}
 			if src.URL == "" {
 				// Local nodes can be edited in place, so the form shows their
 				// address. Credentials and other options are never returned.
@@ -103,11 +118,6 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		sources = append(sources, map[string]any{"id": src.ID, "name": src.Name, "remote": src.URL != "", "host": host, "interval_hours": src.Interval, "updated_at": src.Updated, "error": src.Error, "usage": src.Usage, "nodes": nodes, "skipped": src.Skipped})
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	defer cancel()
-	_, appliedErr := managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
-	active := appliedErr == nil
-	running := managedproxy.Running(ctx, s.profile, p)
 	state, label := "unconfigured", "尚未配置"
 	_, selected := p.Find(p.Selected)
 	if selected {
@@ -175,7 +185,7 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 	if p.AutoPort && p.Revision == "" {
 		port = 0
 	}
-	jsonReply(w, map[string]any{"route": route, "route_hops": routeHops, "route_error": routeError, "sources": sources, "selected": p.Selected, "port": port, "running": running, "active": active, "state": state, "state_label": label, "network_open": state == "ready", "core_available": coreErr == nil, "core_error": coreError, "version": version.Version, "revision": p.Revision, "bootstrap_dns": strings.Join(p.NodeResolvers(), "、"), "udp_blocked": true, "ipv6_blocked": true})
+	jsonReply(w, map[string]any{"route": route, "route_hops": routeHops, "route_error": routeError, "sources": sources, "selected": p.Selected, "selected_ssh_mode": runtimeSSHModes[p.Selected], "ssh_mode_pending": p.HasSSHModeDrafts(), "port": port, "running": running, "active": active, "state": state, "state_label": label, "network_open": state == "ready", "core_available": coreErr == nil, "core_error": coreError, "version": version.Version, "revision": p.Revision, "bootstrap_dns": strings.Join(p.NodeResolvers(), "、"), "udp_blocked": true, "ipv6_blocked": true})
 }
 func (s *Server) proxyMutation(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("action") == "import-local" && !s.requireLocalConfigAccess(w, r) {
@@ -186,7 +196,7 @@ func (s *Server) proxyMutation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := r.PathValue("action")
-	allowed := map[string]bool{"import": true, "import-local": true, "refresh": true, "edit": true, "edit-node": true, "delete": true, "select": true, "restart": true, "stop": true, "route": true}
+	allowed := map[string]bool{"import": true, "import-local": true, "refresh": true, "edit": true, "edit-node": true, "ssh-mode": true, "delete": true, "select": true, "restart": true, "stop": true, "route": true}
 	if !allowed[action] {
 		http.NotFound(w, r)
 		return
@@ -221,10 +231,20 @@ var proxyCoreActions = map[string]bool{"import": true, "import-local": true, "re
 // workbench keep their wording, and translation. Checks against saved sources
 // and nodes stay in changeProxy, which runs serialized with other operations.
 func checkProxyInput(action string, in proxyInput) error {
+	if in.SSHMode != "" && action != "ssh-mode" {
+		return errors.New("ssh_mode 只能通过 ssh-mode 操作保存")
+	}
 	if in.ConfirmRefresh != "" && (action != "refresh" || in.Content != "" || in.URL != "" || in.HostDownload) {
 		return errors.New("确认更新时仅需提供来源 id 和首次更新的作业 confirm_refresh")
 	}
 	switch action {
+	case "ssh-mode":
+		if in.ID == "" || in.NodeID == "" {
+			return errors.New("保存 SSH 连接方式需要 id 和 node_id")
+		}
+		if in.SSHMode != "shared" && in.SSHMode != "independent" {
+			return errors.New("SSH 连接方式应为 shared 或 independent")
+		}
 	case "import":
 		if in.ID != "" {
 			return errors.New("proxy.import 不按 id 导入：GET /api/proxy/local-configs 列出的配置只能在本机 Cage 窗口中导入；请在 content 中提供整份配置，或在 url 中提供订阅链接")
@@ -377,6 +397,12 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 		return managedproxy.Stop(s.profile)
 	}
+	if action == "ssh-mode" {
+		if err := p.SetSSHModeDraft(in.ID, in.NodeID, in.SSHMode); err != nil {
+			return err
+		}
+		return p.Save(s.profile)
+	}
 	if action == "select" || action == "restart" || action == "route" {
 		if action == "route" {
 			if len(in.Hops) > 0 {
@@ -418,6 +444,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			p.Port = in.Port
 			p.AutoPort = false
 		}
+		p.ApplySSHModeDrafts()
 		return s.applyProxy(p, cfg, resumeVersion, action != "restart")
 	}
 	_, oldRouteErr := p.Route()
@@ -441,6 +468,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			return errors.New("该来源包含当前代理链中的节点，请先选择并应用其他来源的节点")
 		}
 		p.Sources = append(p.Sources[:index], p.Sources[index+1:]...)
+		p.PruneSSHModeSettings()
 		if _, ok := p.Find(p.Selected); !ok {
 			p.Selected = ""
 			p.Chain = nil

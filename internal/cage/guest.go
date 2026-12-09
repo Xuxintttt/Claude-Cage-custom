@@ -126,12 +126,16 @@ var browserSettingsPage string
 //go:embed split-extension/control.js
 var splitControl string
 
+//go:embed split-extension/downloads.js
+var splitDownloads string
+
 func splitExtensionScript() string {
 	return "split_directory=/usr/local/lib/cage-split\nsudo install -d -m 0755 \"$split_directory\"\n" +
 		"sudo tee \"$split_directory\"/manifest.json >/dev/null <<'CAGE_MANIFEST'\n" + splitManifest + "\nCAGE_MANIFEST\n" +
 		"sudo tee \"$split_directory\"/control.html >/dev/null <<'CAGE_HTML'\n" + splitPage + "\nCAGE_HTML\n" +
 		"sudo tee \"$split_directory\"/settings.html >/dev/null <<'CAGE_SETTINGS_HTML'\n" + browserSettingsPage + "\nCAGE_SETTINGS_HTML\n" +
-		"sudo tee \"$split_directory\"/control.js >/dev/null <<'CAGE_CONTROL'\n" + splitControl + "\nCAGE_CONTROL\n"
+		"sudo tee \"$split_directory\"/control.js >/dev/null <<'CAGE_CONTROL'\n" + splitControl + "\nCAGE_CONTROL\n" +
+		"sudo tee \"$split_directory\"/downloads.js >/dev/null <<'CAGE_DOWNLOAD_CONTROL'\n" + splitDownloads + "\nCAGE_DOWNLOAD_CONTROL\n"
 }
 
 func browserClipboardScript() string {

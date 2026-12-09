@@ -123,17 +123,7 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 	if *wait != 0 && command != "call" && command != "job" {
 		return bad("--wait is valid only for call and job.")
 	}
-	if *config == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return finish(nil, err)
-		}
-		*config = filepath.Join(home, ".claude-cage", "config.json")
-		if clientOnly {
-			*config = filepath.Join(home, ".claude-cage", "client", "config.json")
-		}
-	}
-	path, err := filepath.Abs(*config)
+	path, err := cage.ResolveConfigPath(*config, clientOnly)
 	if err != nil {
 		return finish(nil, err)
 	}

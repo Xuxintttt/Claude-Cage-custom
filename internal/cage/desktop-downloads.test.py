@@ -33,6 +33,7 @@ class DesktopDownloadsTests(unittest.TestCase):
         self.workspace.mkdir()
         self.finished = threading.Event()
         self.manager = downloads.Downloads(self.root / 'private', str(self.workspace), copy.copy_to_workspace)
+        self.addCleanup(self.manager.close)
         original = self.manager.persist
         def persist():
             original()
@@ -200,6 +201,218 @@ class DesktopDownloadsTests(unittest.TestCase):
         self.assertEqual(self.wait()['state'], 'failed')
         self.assertFalse((self.workspace / 'Downloads').exists())
 
+    def wait_worker(self, key):
+        deadline = time.monotonic() + 3
+        while key in self.manager._workers and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertNotIn(key, self.manager._workers)
+
+    def test_unused_save_request_is_not_a_download_and_can_be_stopped(self):
+        target = Path(self.manager.begin('unused.txt'))
+        item = self.manager.snapshot()[0]
+        self.assertEqual(item['state'], 'awaiting_file')
+        self.assertTrue(item['canStopWaiting'])
+        self.assertFalse(item['canDismiss'])
+        self.manager.stop_waiting(item['id'])
+        self.assertEqual(self.manager.snapshot()[0]['state'], 'canceled')
+        self.wait_worker(item['id'])
+        # A late application write is retained, never falsely exported as complete.
+        target.write_bytes(b'late writer')
+        self.manager.dismiss(item['id'])
+        self.assertEqual(self.manager.snapshot(), [])
+        self.assertEqual(target.read_bytes(), b'late writer')
+        self.assertFalse((self.workspace / 'Downloads').exists())
+
+    def test_empty_request_expires_but_never_becomes_network_failure(self):
+        with mock.patch.object(downloads, 'WAIT_FOR_FILE_TIMEOUT', .05):
+            target = Path(self.manager.begin('unused.txt'))
+            item = self.wait()
+            self.assertEqual(item['state'], 'canceled')
+            self.assertIn('应用未写入', item['error'])
+            self.assertFalse(target.exists())
+
+    def test_unrelated_downloads_events_do_not_prevent_request_timeout(self):
+        home = self.root / 'chatter-home'
+        home.mkdir()
+        self.manager.home_dir = home
+        self.manager.user_downloads_dir = home / 'Downloads'
+        stopped = threading.Event()
+        def chatter():
+            unrelated = self.manager.user_downloads_dir / 'unrelated.txt'
+            while not stopped.is_set():
+                unrelated.write_bytes(b'unrelated writes')
+                stopped.wait(.005)
+        with mock.patch.object(downloads, 'WAIT_FOR_FILE_TIMEOUT', .05):
+            target = Path(self.manager.begin('unused.txt', current_folder=str(self.manager.user_downloads_dir)))
+            writer = threading.Thread(target=chatter)
+            writer.start()
+            try:
+                self.assertTrue(self.finished.wait(.8), 'unrelated inotify chatter kept the request alive')
+                self.assertEqual(self.manager.snapshot()[0]['state'], 'canceled')
+                self.assertEqual(target.read_bytes(), b'')
+            finally:
+                stopped.set()
+                writer.join(2)
+
+    def test_stop_waiting_refuses_an_open_writer(self):
+        target = Path(self.manager.begin('busy.txt'))
+        key = self.manager.snapshot()[0]['id']
+        with target.open('wb') as output:
+            output.write(b'complete')
+            output.flush()
+            with self.assertRaisesRegex(ValueError, '仍在写入'):
+                self.manager.stop_waiting(key)
+            with self.assertRaises(ValueError):
+                self.manager.dismiss(key)
+        item = self.wait()
+        self.assertEqual(item['state'], 'saved')
+        self.wait_worker(key)
+        self.manager.dismiss(key)
+        self.assertEqual(target.read_bytes(), b'complete')
+        self.assertEqual(Path(item['path']).read_bytes(), b'complete')
+
+    def test_active_copy_cannot_be_stopped_or_dismissed_and_close_joins_it(self):
+        copying, release = threading.Event(), threading.Event()
+        original = self.manager.copier
+        def copier(*args):
+            copying.set()
+            if not release.wait(3):
+                raise ValueError('test copy was not released')
+            return original(*args)
+        self.manager.copier = copier
+        target = Path(self.manager.begin('copying.txt'))
+        key = self.manager.snapshot()[0]['id']
+        target.write_bytes(b'copy all these bytes')
+        self.assertTrue(copying.wait(2))
+        self.assertEqual(self.manager.snapshot()[0]['state'], 'saving')
+        self.assertFalse(self.manager.snapshot()[0]['canStopWaiting'])
+        self.assertFalse(self.manager.snapshot()[0]['canDismiss'])
+        with self.assertRaises(ValueError):
+            self.manager.stop_waiting(key)
+        with self.assertRaises(ValueError):
+            self.manager.dismiss(key)
+        closer = threading.Thread(target=self.manager.close)
+        closer.start()
+        try:
+            self.assertTrue(closer.is_alive())
+        finally:
+            release.set()
+            closer.join(3)
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(self.manager._workers, {})
+        item = self.manager.snapshot()[0]
+        self.assertEqual(item['state'], 'saved')
+        self.assertEqual(Path(item['path']).read_bytes(), b'copy all these bytes')
+        self.manager.dismiss(key)
+        self.assertTrue(target.is_file())
+        self.assertTrue(Path(item['path']).is_file())
+
+    def test_close_stops_all_waiting_workers_without_removing_files(self):
+        first = Path(self.manager.begin('one.txt'))
+        second = Path(self.manager.begin('two.txt'))
+        threads = [entry[1] for entry in self.manager._workers.values()]
+        self.manager.close()
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(self.manager._workers, {})
+        self.assertTrue(first.parent.is_dir())
+        self.assertTrue(second.parent.is_dir())
+        with self.assertRaisesRegex(ValueError, '已关闭'):
+            self.manager.begin('late.txt')
+
+    def test_explicit_private_stage_reference_reuses_only_that_request(self):
+        first = Path(self.manager.begin('same.txt'))
+        second = Path(self.manager.begin('same.txt'))
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.manager.begin('same.txt', current_folder=str(first.parent)), str(first))
+        self.assertEqual(self.manager.begin('same.txt', current_file=str(first)), str(first))
+        self.assertEqual(len(self.manager.snapshot()), 2)
+        with first.open('wb') as writer:
+            writer.write(b'in use')
+            writer.flush()
+            with self.assertRaises(ValueError):
+                self.manager.begin('same.txt', current_file=str(first))
+
+    def test_safe_download_folder_preserves_hint_without_duplicate_export(self):
+        home = self.root / 'home'
+        home.mkdir()
+        manager = downloads.Downloads(self.root / 'other-private', str(self.workspace), copy.copy_to_workspace,
+                                      home_dir=home, watch_user_downloads=True)
+        self.addCleanup(manager.close)
+        folder = home / 'Downloads'
+        path = Path(manager.begin('目录 #%.txt', current_folder=str(folder)))
+        self.assertEqual(path.parent, folder)
+        self.assertEqual(path.read_bytes(), b'')
+        time.sleep(.25)
+        self.assertEqual(manager.snapshot()[0]['state'], 'awaiting_file')
+        self.assertEqual(manager.begin(path.name, current_file=str(path)), str(path))
+        self.assertEqual(len(manager.snapshot()), 1)
+        path.write_bytes(b'guest export')
+        deadline = time.monotonic() + 3
+        while manager.snapshot()[0]['state'] != 'saved' and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(manager.snapshot()[0]['state'], 'saved')
+        time.sleep(.25)
+        self.assertEqual(len(manager.snapshot()), 1)
+        self.assertEqual(len(list((self.workspace / 'Downloads').iterdir())), 1)
+        self.assertEqual(Path(manager.snapshot()[0]['path']).read_bytes(), b'guest export')
+        with self.assertRaises(ValueError):
+            manager.begin(path.name, current_folder=str(folder))
+        self.assertEqual(path.read_bytes(), b'guest export')
+
+    def test_suggested_paths_reject_shared_external_links_and_existing_files(self):
+        home = self.root / 'safe-home'
+        folder = home / 'Downloads'
+        folder.mkdir(parents=True)
+        manager = downloads.Downloads(self.root / 'safe-private', str(self.workspace), copy.copy_to_workspace, home_dir=home)
+        self.addCleanup(manager.close)
+        for candidate in (self.workspace, self.root, folder / '..', home / '.ssh', manager.directory):
+            with self.subTest(candidate=str(candidate)), self.assertRaises((ValueError, OSError)):
+                manager.begin('file.txt', current_folder=str(candidate))
+        existing = folder / 'file.txt'
+        existing.write_bytes(b'keep')
+        with self.assertRaises(ValueError):
+            manager.begin('file.txt', current_file=str(existing))
+        self.assertEqual(existing.read_bytes(), b'keep')
+        existing.unlink()
+        folder.rmdir()
+        folder.symlink_to(self.workspace, target_is_directory=True)
+        with self.assertRaises((ValueError, OSError)):
+            manager.begin('escape.txt', current_folder=str(folder))
+        self.assertFalse((self.workspace / 'escape.txt').exists())
+        self.assertEqual(manager.snapshot(), [])
+
+    def test_restart_reclassifies_legacy_empty_waits_without_touching_files(self):
+        target = Path(self.manager.begin('legacy.txt'))
+        self.manager.close()
+        records = json.loads(self.manager.manifest.read_text())
+        records[0].update(state='failed', error='长时间未收到完整文件，请从原应用重新下载')
+        self.manager.manifest.write_text(json.dumps(records))
+        restored = downloads.Downloads(self.manager.directory, str(self.workspace), copy.copy_to_workspace)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.snapshot()[0]['state'], 'canceled')
+        self.assertIn('未收到文件', restored.snapshot()[0]['error'])
+        self.assertTrue(target.parent.is_dir())
+        target.parent.rmdir()
+        restored.dismiss(restored.snapshot()[0]['id'])
+        self.assertEqual(restored.snapshot(), [])
+
+    def test_restart_does_not_classify_a_partial_download_as_an_empty_request(self):
+        target = Path(self.manager.begin('partial.txt'))
+        temporary = target.with_name(target.name + '.crdownload')
+        temporary.write_bytes(b'keep these partial bytes')
+        deadline = time.monotonic() + 2
+        while self.manager.snapshot()[0]['state'] == 'awaiting_file' and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.manager.close()
+        restored = downloads.Downloads(self.manager.directory, str(self.workspace), copy.copy_to_workspace)
+        self.addCleanup(restored.close)
+        item = restored.snapshot()[0]
+        self.assertEqual(item['state'], 'failed')
+        self.assertIn('跟踪或保存被中断', item['error'])
+        self.assertFalse(item['retryable'])
+        restored.dismiss(item['id'])
+        self.assertEqual(temporary.read_bytes(), b'keep these partial bytes')
+
     @unittest.skipUnless(os.environ.get('DBUS_SESSION_BUS_ADDRESS'), 'run under dbus-run-session')
     def test_real_portal_savefile_response_and_cancel_openfile(self):
         import gi
@@ -229,6 +442,53 @@ class DesktopDownloadsTests(unittest.TestCase):
         target = Path(unquote(urlsplit(responses[0][1]['uris'][0]).path))
         target.write_bytes(b'real dbus export')
         self.assertEqual(Path(self.wait()['path']).read_bytes(), b'real dbus export')
+        # Strict offline caller: preserve an explicitly suggested safe folder,
+        # including byte-array encoding, and reuse only the returned exact path.
+        safe_home = self.root / 'portal-home'
+        safe_home.mkdir()
+        self.manager.home_dir = safe_home
+        self.manager.user_downloads_dir = safe_home / 'Downloads'
+        received.clear()
+        self.finished.clear()
+        suggested = self.manager.user_downloads_dir / '路径 #%.txt'
+        client.call_sync('org.freedesktop.portal.Desktop', files.ROOT, files.PORTAL, 'SaveFile',
+            GLib.Variant('(ssa{sv})', ('', '保存到原目录', {
+                'current_name': GLib.Variant('s', suggested.name),
+                'current_folder': GLib.Variant('ay', list(os.fsencode(suggested.parent) + b'\0')),
+                'handle_token': GLib.Variant('s', 'folder_probe')})),
+            GLib.VariantType.new('(o)'), Gio.DBusCallFlags.NONE, 5000, None)
+        self.assertTrue(received.wait(5))
+        chosen = Path(unquote(urlsplit(responses[-1][1]['uris'][0]).path))
+        self.assertEqual(chosen, suggested, 'a caller may reject a silently steered parent directory')
+        self.assertEqual(self.manager.snapshot()[0]['state'], 'awaiting_file')
+        before = len(self.manager.snapshot())
+        received.clear()
+        client.call_sync('org.freedesktop.portal.Desktop', files.ROOT, files.PORTAL, 'SaveFile',
+            GLib.Variant('(ssa{sv})', ('', '使用明确的保存路径', {
+                'current_file': GLib.Variant('ay', list(os.fsencode(chosen) + b'\0')),
+                'handle_token': GLib.Variant('s', 'file_probe')})),
+            GLib.VariantType.new('(o)'), Gio.DBusCallFlags.NONE, 5000, None)
+        self.assertTrue(received.wait(5))
+        self.assertEqual(Path(unquote(urlsplit(responses[-1][1]['uris'][0]).path)), chosen)
+        self.assertEqual(len(self.manager.snapshot()), before)
+        chosen.write_bytes(b'preserved guest folder')
+        self.assertEqual(Path(self.wait()['path']).read_bytes(), b'preserved guest folder')
+        # Invalid or wrongly typed hints fail before creating any download or
+        # portal request. They must never silently select a different directory.
+        before = len(self.manager.snapshot())
+        bad_values = [GLib.Variant('s', str(suggested.parent))]
+        for raw in (b'', b'\0', b'/tmp/no-terminator', b'/tmp/a\0extra\0', b'relative\0', b'/tmp/../escape\0'):
+            bad_values.append(GLib.Variant('ay', list(raw)))
+        for index, value in enumerate(bad_values):
+            with self.subTest(hint=index), self.assertRaises(GLib.Error):
+                client.call_sync('org.freedesktop.portal.Desktop', files.ROOT, files.PORTAL, 'SaveFile',
+                    GLib.Variant('(ssa{sv})', ('', 'invalid path', {
+                        'current_name': GLib.Variant('s', 'invalid.txt'),
+                        'current_folder': value,
+                        'handle_token': GLib.Variant('s', f'invalid_{index}')})),
+                    GLib.VariantType.new('(o)'), Gio.DBusCallFlags.NONE, 5000, None)
+        self.assertEqual(len(self.manager.snapshot()), before)
+        self.assertEqual(broker.requests, {})
         received.clear()
         client.call_sync('org.freedesktop.portal.Desktop', files.ROOT, files.PORTAL, 'OpenFile',
             GLib.Variant('(ssa{sv})', ('', '打开文件', {'handle_token': GLib.Variant('s', 'open_probe')})),

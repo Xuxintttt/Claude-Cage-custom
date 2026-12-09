@@ -70,6 +70,7 @@ export function resolveWorkbenchShortcut(
     return null;
   }
 
+  if (key === "k" && !event.shiftKey) return { type: "quick-jump" };
   if (key === "o") {
     return event.shiftKey ? { type: "show-favorites" } : { type: "open-project" };
   }

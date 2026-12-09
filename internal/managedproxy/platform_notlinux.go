@@ -7,7 +7,7 @@ import (
 	"errors"
 )
 
-func startLinuxCore(context.Context, string, Store) error {
+func startLinuxCore(context.Context, string, Store, bool) error {
 	return errors.New("Linux core is unavailable on this platform")
 }
 func stopLinuxCore(string) error { return errors.New("Linux core is unavailable on this platform") }

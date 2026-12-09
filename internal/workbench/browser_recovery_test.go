@@ -17,7 +17,7 @@ func TestDownloadRetryUsesAuthenticatedFixedGuestAction(t *testing.T) {
 	s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {
 		called++
 		lastURL = r.URL.String()
-		if (lastURL != "http://127.0.0.1:18500/download-retry" && lastURL != "http://127.0.0.1:18500/download-discard") || r.Header.Get("Authorization") != "Bearer guest-test-token" {
+		if !strings.HasPrefix(lastURL, "http://127.0.0.1:18500/download-") || r.Header.Get("Authorization") != "Bearer guest-test-token" {
 			t.Fatal("download action did not use the fixed authenticated guest endpoint", lastURL)
 		}
 		var input struct{ ID string }
@@ -26,7 +26,7 @@ func TestDownloadRetryUsesAuthenticatedFixedGuestAction(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
 	}))
-	for _, action := range []string{"download-retry", "download-discard", "editor-restart"} {
+	for _, action := range []string{"download-retry", "download-discard", "download-pause", "download-resume", "download-cancel", "editor-restart"} {
 		if w := request(s, "POST", "/api/browser/"+action, s.origin, `{}`, false); w.Code != 401 {
 			t.Fatal("recovery accepted without session", action, w.Code)
 		}
@@ -45,5 +45,11 @@ func TestDownloadRetryUsesAuthenticatedFixedGuestAction(t *testing.T) {
 	}
 	if w := request(s, "POST", "/api/browser/download-discard", s.origin, `{"id":"download-id"}`, true); w.Code != 200 || called != 2 || lastURL != "http://127.0.0.1:18500/download-discard" {
 		t.Fatal("authorized discard failed", w.Code, w.Body.String())
+	}
+	for _, action := range []string{"download-pause", "download-resume", "download-cancel"} {
+		previous := called
+		if w := request(s, "POST", "/api/browser/"+action, s.origin, `{"id":"download-id"}`, true); w.Code != 200 || called != previous+1 || lastURL != "http://127.0.0.1:18500/"+action {
+			t.Fatal("authorized transfer control failed", action, w.Code, w.Body.String())
+		}
 	}
 }

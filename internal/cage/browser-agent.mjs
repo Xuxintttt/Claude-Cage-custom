@@ -192,6 +192,7 @@ const downloads = new DownloadManager({
   directory: "/home/cage-browser",
   changed: () => broadcastState(),
   cancel: id => cdp("Browser.cancelDownload", { guid: id }),
+  control: async (action, id) => (await controlDownloads(action, [id]))[0],
   save: async (id, name) => {
     let output;
     try {
@@ -202,6 +203,31 @@ const downloads = new DownloadManager({
     return JSON.parse(output);
   },
 });
+let downloadControlQueue = Promise.resolve();
+function controlDownloads(action, ids) {
+  const next = downloadControlQueue.then(async () => {
+    const sid = await splitController();
+    const reply = await cdp("Runtime.evaluate", {
+      expression: `manageCageDownloads(${JSON.stringify({ action, ids })})`,
+      awaitPromise: true, returnByValue: true,
+    }, sid);
+    if (reply.exceptionDetails || !Array.isArray(reply.result?.value))
+      throw new Error("浏览器未能完成下载操作，请检查下载状态后重试。");
+    return reply.result.value;
+  });
+  downloadControlQueue = next.catch(() => {});
+  return next;
+}
+let checkingDownloads = false;
+setInterval(async () => {
+  if (!ready || shuttingDown || checkingDownloads) return;
+  const ids = downloads.snapshot().filter(item => !["saved", "saving"].includes(item.state)).map(item => item.id);
+  if (!ids.length) return;
+  checkingDownloads = true;
+  try { downloads.syncBrowser(await controlDownloads("list", ids)); }
+  catch { /* A controller restart does not discard real transfer progress. */ }
+  finally { checkingDownloads = false; }
+}, 1500).unref();
 const uploadDirectory = "/home/cage-browser/.uploads";
 rmSync(uploadDirectory, { recursive: true, force: true });
 rmSync("/home/cage-browser/.cage-uploads", { recursive: true, force: true });
@@ -948,6 +974,10 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify(result)); return;
     }
     if (req.url === "/upload-cancel") { uploads.cancel(input.id); res.end('{"ok":true}'); return; }
+    if (["/download-pause", "/download-resume", "/download-cancel"].includes(req.url)) {
+      res.end(JSON.stringify(await downloads.transfer(req.url.slice("/download-".length), input.id)));
+      return;
+    }
     if (req.url === "/download-retry") {
       res.end(JSON.stringify(downloads.retry(input.id)));
       return;

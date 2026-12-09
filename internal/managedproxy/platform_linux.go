@@ -179,12 +179,17 @@ func stopLinuxCore(profile string) error {
 	return os.Remove(path)
 }
 
-func startLinuxCore(ctx context.Context, profile string, s Store) error {
+func startLinuxCore(ctx context.Context, profile string, s Store, preserve bool) error {
 	name, err := PhysicalInterface(ctx)
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(Dir(profile), "config.yaml")
+	if preserve {
+		if err := prepareCoreConfig(profile, s, name, true); err != nil {
+			return err
+		}
+	}
 	if BindingMatches(path, name) && Running(ctx, profile, s) {
 		return nil
 	}
@@ -206,18 +211,13 @@ func startLinuxCore(ctx context.Context, profile string, s Store) error {
 	if err := host.EnsurePrivateDir(filepath.Dir(Socket(profile))); err != nil {
 		return err
 	}
-	b, err := s.Runtime(profile)
-	if err != nil {
-		return err
-	}
-	b, err = BindInterface(b, name)
-	if err != nil {
-		return err
-	}
-	if err := Write(path, b); err != nil {
+	if err := prepareCoreConfig(profile, s, name, preserve); err != nil {
 		return err
 	}
 	_ = os.Remove(Socket(profile))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	log := CoreLogStream(diagnostics.New(profile), profile, "warn")
 
 	cmd := exec.Command(core, "-d", Dir(profile), "-f", path)

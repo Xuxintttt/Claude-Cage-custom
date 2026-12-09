@@ -13,9 +13,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args is ["--install-update"]) return UpdateInstaller.Run().GetAwaiter().GetResult();
+        if (args is ["--install-update"]) return Backend.CustomProfile ? 2 : UpdateInstaller.Run().GetAwaiter().GetResult();
         if (args is ["--cli-update"])
         {
+            if (Backend.CustomProfile) return 2;
             try
             {
                 var profileKey = InstanceKey();

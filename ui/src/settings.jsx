@@ -25,7 +25,6 @@ import {
   Palette,
   UserRound,
   Archive,
-  Info,
 } from "lucide-react";
 import { api } from "./api";
 import "./settings.css";
@@ -43,7 +42,6 @@ import { EnvironmentDeviceReset } from "./environment-device-reset";
 import { ResourceSettings } from "./resources";
 import { DiagnosticSettings } from "./diagnostics.jsx";
 import { AccountSettings } from "./account";
-import { AboutSettings } from "./about-settings";
 import { useTranslation } from "./interface-language.mjs";
 
 function ExitIPDetails({ location, checked, tr }) {
@@ -104,10 +102,10 @@ const sectionGroups = [
     ["network", "网络与代理", Globe2],
     ["region", "时区与语言", Clock3],
     ["project", "环境与恢复", RotateCcw],
-    ["about", "关于", Info],
   ],
 ];
 export function SettingsPanel({
+  taskSlotRef,
   current,
   status,
   workspace = "",
@@ -327,12 +325,12 @@ export function SettingsPanel({
             </div>
           ))}
         </nav>
+        {taskSlotRef && <div ref={taskSlotRef} className="studio-settings-tasks" />}
       </aside>
       <div className="settings-main">
         <div className={section === "archived-sessions" ? "settings-content settings-content--archives" : "settings-content"} ref={contentRef}>
           {section === "appearance" && <AppearanceSettings />}
           {section === "notifications" && <NotificationSettings />}
-          {section === "about" && <AboutSettings />}
           {section === "archived-sessions" && <ArchivedSessions ready={status.ready && !busy} />}
           {section === "vault" && <PasswordVaultSettings onConfirm={onConfirm} onDirty={setAccountDirty} />}
           {section === "account" && <AccountSettings busy={busy} onDirty={setAccountDirty} onConfirm={onConfirm} />}

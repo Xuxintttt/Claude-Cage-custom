@@ -32,6 +32,8 @@ internal sealed class MainWindow : Form
     private readonly ToolStripMenuItem completeUpdateTrayItem;
     private readonly AppUpdater updater;
     private int expectedPort;
+    private (CoreWebView2 Core, ulong NavigationId)? websiteSshDocument;
+    private bool websiteSshOpen;
     private bool controllerNeedsUpdate, allowQuit, bootstrapping, initializing, webFailed, quitProbeInFlight, pickerOpen;
     private bool? lastPublishedVisible, lastPublishedFocused;
     private bool completingSmoke;
@@ -55,7 +57,7 @@ internal sealed class MainWindow : Form
         };
         Deactivate += (_, _) => { PublishFocus(false); Script("window.dispatchEvent(new Event('cage-window-deactivated'));"); };
         AutoScaleMode = AutoScaleMode.Dpi; AutoScaleDimensions = new SizeF(96, 96);
-        Text = "Cage";
+        Text = "Claude-Cage";
         chrome = LoadSavedAppearance() ?? WindowChrome.SystemDefault();
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = chrome.Background;
@@ -75,7 +77,7 @@ internal sealed class MainWindow : Form
         var trayMenu = new TrayMenu();
         AddTrayItem("打开 Cage", TrayIconKind.Open, (_, _) => RestoreWindow());
         AddTrayItem("重新加载界面", TrayIconKind.CheckUpdates, async (_, _) => await ReloadWorkbench());
-        AddTrayItem("检查应用更新…", TrayIconKind.CheckUpdates, (_, _) => updater!.Handle("check"));
+        if (!Backend.CustomProfile) AddTrayItem("检查应用更新…", TrayIconKind.CheckUpdates, (_, _) => updater!.Handle("check"));
         completeUpdateTrayItem = (ToolStripMenuItem)AddTrayItem("完成待安装更新…", TrayIconKind.CheckUpdates, async (_, _) => {
             RestoreWindow();
             if (ConfirmStop()) await Bootstrap("--complete-update");
@@ -92,7 +94,7 @@ internal sealed class MainWindow : Form
                 if (item.Tag is TrayItemMetadata meta) item.Text = InterfaceLanguage.Text(meta.SourceKey);
             (chrome ?? WindowChrome.SystemDefault()).ApplyMenu(trayMenu);
         };
-        tray = new NotifyIcon { Icon = Icon, Text = "Cage", Visible = true, ContextMenuStrip = trayMenu };
+        tray = new NotifyIcon { Icon = Icon, Text = "Claude-Cage", Visible = true, ContextMenuStrip = trayMenu };
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) RestoreWindow(); };
         tray.DoubleClick += (_, _) => RestoreWindow();
         tray.BalloonTipClicked += (_, _) => {
@@ -342,7 +344,10 @@ internal sealed class MainWindow : Form
             core.Settings.IsPinchZoomEnabled = false; core.Settings.IsSwipeNavigationEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
             core.Settings.IsPasswordAutosaveEnabled = false; core.Settings.IsGeneralAutofillEnabled = false;
-            core.NavigationStarting += (_, e) => { if (!UpdatePolicy.IsWorkbench(e.Uri, expectedPort)) e.Cancel = true; };
+            core.NavigationStarting += (_, e) => {
+                websiteSshDocument = null;
+                if (!UpdatePolicy.IsWorkbench(e.Uri, expectedPort)) e.Cancel = true;
+            };
             core.NewWindowRequested += (_, e) => e.Handled = true;
             core.DownloadStarting += (_, e) => e.Cancel = true;
             core.PermissionRequested += (_, e) => {
@@ -358,6 +363,7 @@ internal sealed class MainWindow : Form
                     or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
                 {
                     webFailed = true;
+                    websiteSshDocument = null;
                     Error(InterfaceLanguage.Text("工作台显示进程已退出。后台任务保留，可重试连接。"));
                 }
             };
@@ -371,6 +377,7 @@ internal sealed class MainWindow : Form
                         _ => InterfaceLanguage.Format("打开工作台失败：内置网页组件未能加载本机工作台（错误代码 {0}）。请点击“重试连接”；仍失败时请保留此错误提示并反馈给维护者。后台任务不会因此自动结束。", e.WebErrorStatus.ToString()),
                     }); return;
                 }
+                if (IsWebsiteSshPage(core.Source)) websiteSshDocument = (core, e.NavigationId);
                 status.Hide(); web.Show(); web.Focus(); PublishVisibility(force: true);
             };
             await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript);
@@ -522,7 +529,7 @@ internal sealed class MainWindow : Form
             }
             var entry = UpdatePolicy.Entry(data.Text("url")); expectedPort = entry.Port;
             smokePhase = "loading_workbench";
-            Text = controllerNeedsUpdate ? InterfaceLanguage.Text("Cage（更新待完成）") : "Cage";
+            Text = controllerNeedsUpdate ? "Claude-Cage（更新待完成）" : "Claude-Cage";
             web.CoreWebView2.Navigate(entry.AbsoluteUri);
         }
         catch (OperationCanceledException) { if (!lifetime.IsCancellationRequested) Error(InterfaceLanguage.Text("启动工作台失败：等待本机后台响应超时。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。")); }
@@ -573,6 +580,14 @@ internal sealed class MainWindow : Form
         return new { fileSelection = selection, count = paths.Length };
     }
 
+    private bool IsWebsiteSshPage(string? source) =>
+        UpdatePolicy.IsWorkbench(source, expectedPort) && new Uri(source!).AbsolutePath == "/";
+
+    private bool IsWebsiteSshDocument(CoreWebView2? core, ulong navigationId) =>
+        core != null && !IsDisposed && !web.IsDisposed &&
+        ReferenceEquals(core, web.CoreWebView2) && ReferenceEquals(core, websiteSshDocument?.Core) &&
+        websiteSshDocument?.NavigationId == navigationId && IsWebsiteSshPage(core.Source);
+
     private async void Receive(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         // CoreWebView2.WebMessageReceived is top-document only. Frame messages
@@ -600,6 +615,30 @@ internal sealed class MainWindow : Form
             object? result;
             switch (request.Text("action"))
             {
+                case "websiteSsh":
+                {
+                    var core = sender as CoreWebView2;
+                    if (websiteSshDocument is not { } document || !IsWebsiteSshDocument(core, document.NavigationId) ||
+                        !IsWebsiteSshPage(e.Source) || request.EnumerateObject().Count() != 1)
+                        throw new InvalidDataException("网站 SSH 请求不属于当前工作台。");
+                    if (!Visible || Form.ActiveForm != this || websiteSshOpen)
+                        throw new InvalidOperationException("请返回 Claude-Cage 窗口并完成当前对话框。");
+                    websiteSshOpen = true;
+                    try {
+                        if (!await WebsiteSsh.HasCurrentUserActivation(
+                                () => core!.ExecuteScriptAsync("Boolean(navigator.userActivation?.isActive)"),
+                                () => !lifetime.IsCancellationRequested && Visible && Form.ActiveForm == this &&
+                                    IsWebsiteSshDocument(core, document.NavigationId)))
+                            throw new InvalidOperationException("请在当前 Claude-Cage 窗口点击网站 SSH 按钮。");
+                        result = await WebsiteSsh.Choose(this, lifetime.Token,
+                            () => IsWebsiteSshDocument(core, document.NavigationId));
+                    } catch {
+                        if (!IsWebsiteSshDocument(core, document.NavigationId)) return;
+                        throw;
+                    } finally { websiteSshOpen = false; }
+                    if (!IsWebsiteSshDocument(core, document.NavigationId)) return;
+                    break;
+                }
                 case "remoteInput":
                     var accepted = nativeInput.ProcessRequest(request, web, web.ZoomFactor, out var returnedFocus);
                     result = request.TryGetProperty("returnFocus", out var restore) && restore.ValueKind == JsonValueKind.True
@@ -762,7 +801,7 @@ internal sealed class MainWindow : Form
                     retry.Text = InterfaceLanguage.Text("重试连接");
                     existing.Text = InterfaceLanguage.Text("打开现有环境保存文件");
                     complete.Text = InterfaceLanguage.Text("保存后停止环境并完成更新");
-                    Text = controllerNeedsUpdate ? InterfaceLanguage.Text("Cage（更新待完成）") : "Cage";
+                    Text = controllerNeedsUpdate ? "Claude-Cage（更新待完成）" : "Claude-Cage";
                     result = true; break;
                 case "appearance":
                     var mode = request.Text("mode"); var background = request.Text("background");
@@ -906,6 +945,9 @@ internal sealed class MainWindow : Form
             data.error ? item.reject(new Error(data.error)) : item.resolve(data.result);
           });
           const cage = {postMessage(request) { return new Promise((resolve, reject) => {
+            if (request.action === 'websiteSsh' && !navigator.userActivation?.isActive) {
+              reject(new Error('请点击工作台中的网站 SSH 按钮')); return;
+            }
             const id = crypto.randomUUID();
             // File commands have a 30-minute backend deadline. Leave time for
             // the native file dialog and the final subprocess response.

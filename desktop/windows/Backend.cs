@@ -12,9 +12,14 @@ internal static class Backend
     internal static readonly TimeSpan UpdateStopDeadline = TimeSpan.FromMinutes(9);
 
     public static bool ClientOnly => File.Exists(Path.Combine(AppContext.BaseDirectory, "resources", "client-only"));
-    private static string ConfigPath => Path.GetFullPath(
-        Environment.GetEnvironmentVariable("CLAUDE_CAGE_CONFIG") is { Length: > 0 } configured
-            ? configured : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude-cage", ClientOnly ? "client" : "", "config.json"));
+    public static bool CustomProfile => File.Exists(Path.Combine(AppContext.BaseDirectory, "resources", "custom-profile"));
+    private static string ConfigPath => ResolveConfigPath(AppContext.BaseDirectory,
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("CLAUDE_CAGE_CONFIG"), ClientOnly, CustomProfile);
+    internal static string ResolveConfigPath(string app, string user, string? configured, bool clientOnly, bool custom) =>
+        Path.GetFullPath(configured is { Length: > 0 } ? configured : custom
+            ? Path.Combine(app, "Profile", "config.json")
+            : Path.Combine(user, ".claude-cage", clientOnly ? "client" : "", "config.json"));
     public static string Root => Path.GetDirectoryName(ConfigPath)!;
     public static string Executable => Path.Combine(AppContext.BaseDirectory, "resources", "cage.exe");
 
@@ -74,6 +79,7 @@ internal static class Backend
         // Helpers execute outside the installed directory. Keep an explicitly
         // selected relative profile bound to the same absolute file.
         start.Environment["CLAUDE_CAGE_CONFIG"] = ConfigPath;
+        if (CustomProfile) start.Environment["CAGE_DISABLE_OFFICIAL_UPGRADE"] = "1";
         if (arguments.Length > 0 && arguments[0] == "desktop") start.Environment["CAGE_DESKTOP_OWNER_PID"] = Environment.ProcessId.ToString();
         foreach (var arg in arguments) start.ArgumentList.Add(arg);
         return start;

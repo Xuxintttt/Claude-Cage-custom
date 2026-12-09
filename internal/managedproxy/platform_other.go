@@ -8,7 +8,7 @@ import (
 )
 
 func coreEnvironment(dir string) []string { return []string{"PATH=/usr/bin:/bin", "HOME=" + dir} }
-func startWindowsCore(context.Context, string, Store) error {
+func startWindowsCore(context.Context, string, Store, bool) error {
 	return errors.New("Windows core is unavailable on this platform")
 }
 func stopWindowsCore(string) error { return errors.New("Windows core is unavailable on this platform") }

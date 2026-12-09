@@ -198,14 +198,18 @@ func run() int {
 		}
 		return 0
 	}
-	path := os.Getenv(cage.ConfigEnv)
-	if path == "" {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, ".claude-cage", "config.json")
-	}
-	path, err = filepath.Abs(path)
+	path, err := cage.ResolveConfigPath(os.Getenv(cage.ConfigEnv), false)
 	if err != nil {
 		return fail(err)
+	}
+	if (args[0] == "update" || args[0] == "app-update") && cage.OfficialAppUpdatesDisabled() {
+		const message = "Official application updates are disabled for this custom build."
+		if args[0] == "app-update" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"phase": "manual", "message": message})
+		} else {
+			fmt.Fprintln(os.Stderr, message)
+		}
+		return 2
 	}
 	if args[0] == "update" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

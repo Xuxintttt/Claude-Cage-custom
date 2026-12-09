@@ -35,7 +35,10 @@ func (s *Server) runManualSafetyCheck() error {
 	s.mu.Lock()
 	interruption := s.safety.interruption
 	s.mu.Unlock()
-	err := s.recoverBrowserControl()
+	err := s.recoverProxyForManualCheck()
+	if err == nil {
+		err = s.recoverBrowserControl()
+	}
 	if err == nil {
 		err = s.runSafetyCheck()
 	}

@@ -3,7 +3,7 @@ import { Activity } from "lucide-react";
 import { api } from "./api";
 import { useTranslation } from "./interface-language.mjs";
 
-export function NetworkLatency({ enabled, revision, selected }) {
+export function NetworkLatency({ enabled, revision, selected, onProxy }) {
   const tr = useTranslation();
   const [sample, setSample] = useState(null),
     [retry, setRetry] = useState(0);
@@ -11,16 +11,26 @@ export function NetworkLatency({ enabled, revision, selected }) {
     if (!enabled) return;
     let cancelled = false,
       timer;
+    const readProxy = async () => {
+      try {
+        const state = await api("/proxy");
+        if (!cancelled) onProxy?.(state);
+        return state;
+      } catch (error) {
+        if (!cancelled) onProxy?.(null);
+        throw error;
+      }
+    };
     const measure = async () => {
       try {
-        const proxy = await api("/proxy");
+        const proxy = await readProxy();
         if (cancelled) return;
         if (!proxy.active || !proxy.running || !proxy.selected) {
           setSample({ label: "延迟 —", detail: "当前代理未连接" });
         } else {
           const result = await api("/proxy/delay", { node_id: proxy.selected });
           if (cancelled) return;
-          const current = await api("/proxy");
+          const current = await readProxy();
           if (cancelled) return;
           if (
             !current.active ||
@@ -57,7 +67,7 @@ export function NetworkLatency({ enabled, revision, selected }) {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [enabled, revision, selected, retry]);
+  }, [enabled, revision, selected, retry, onProxy]);
   return (
     <button
       className="status-latency"

@@ -75,3 +75,10 @@ test("non-Latin shortcuts preserve terminal ownership and respect the active lay
   assert.equal(resolveWorkbenchShortcut(ctrl("Dead", {code:"KeyT"}), {isMac:false}), null);
   assert.equal(resolveWorkbenchShortcut(ctrl("е", {code:"KeyT", isComposing:true}), {isMac:false}), null);
 });
+
+test("quick jump respects input ownership on terminal and desktop surfaces", () => {
+  const chord={key:"k",code:"KeyK",ctrlKey:true};
+  assert.deepEqual(resolveWorkbenchShortcut(chord,{isMac:false}),{type:"quick-jump"});
+  for(const context of [{hasModal:true},{inDesktopPane:true},{inTerminal:true},{inEnvironmentDialog:true}])
+    assert.equal(resolveWorkbenchShortcut(chord,{isMac:false,...context}),null);
+});

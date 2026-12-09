@@ -478,7 +478,7 @@ func (s *Server) fileInputAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := r.PathValue("action")
-	if action != "start" && action != "finish" && action != "cancel" && action != "directory" && action != "download-retry" {
+	if action != "start" && action != "finish" && action != "cancel" && action != "directory" && action != "download-retry" && action != "download-stop-waiting" && action != "download-dismiss" {
 		http.NotFound(w, r)
 		return
 	}
@@ -498,7 +498,7 @@ func (s *Server) fileInputAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "文件传递方式无效", 400)
 		return
 	}
-	if (action == "directory" || action == "download-retry") && input.Target != "desktop" {
+	if (action == "directory" || strings.HasPrefix(action, "download-")) && input.Target != "desktop" {
 		http.Error(w, "文件夹目标无效", 400)
 		return
 	}

@@ -1,5 +1,10 @@
 using Cage.Windows;
 
+#if WINDOWS
+if (args is ["--website-ssh-tests"]) { WebsiteSshTests.Run(); return; }
+#endif
+if (args is ["--custom-profile-tests"]) { CustomProfileTests.Run(); return; }
+
 if (args is ["smoke-wait", var smokeRelease])
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -37,6 +42,7 @@ if (args is ["--app-updater-only"]) return;
 
 #if WINDOWS
 NativeInputTests.Run();
+WebsiteSshTests.Run();
 TrayMenuTests.Run();
 // Use an in-memory data object to leave the developer's clipboard intact.
 using (var preview = new System.Drawing.Bitmap(2, 2))

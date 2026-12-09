@@ -68,6 +68,8 @@ import { ProxyYAMLInput } from "./proxy-yaml-input";
 import { LocalConfigImport } from "./local-config-import";
 import { getClientContext } from "./client-context.mjs";
 import { useWindowVisibility } from "./window-visibility";
+import { sshModeState, sshModeSavePayload } from "./proxy-ssh-mode.mjs";
+import "./proxy-ssh-mode.css";
 import "./proxy.css";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
@@ -118,6 +120,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     [rates, setRates] = useState({ up: 0, down: 0 });
   const [manual, setManual] = useState(emptyManual);
   const [routeDraft, setRouteDraft] = useState(null);
+  const [sshEditorID, setSSHEditorID] = useState("");
+  const [sshEdits, setSSHEdits] = useState({});
   const [routeTest, setRouteTest] = useState(null);
   const [preferredMode, setPreferredMode] = useState(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -523,6 +527,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     chainMode: effectiveChain,
   });
   const manualSSH = manual.type === "ssh";
+  const sshNodes = allNodes.filter((node) => node.type === "ssh");
+  const sshNode = sshNodes.find((node) => node.id === sshEditorID) ||
+    sshNodes.find((node) => node.id === proxy?.selected) || sshNodes[0];
+  const sshState = sshModeState(sshNode, sshEdits[sshNode?.id]);
+  const sshDirty = sshNodes.some((node) => sshModeState(node, sshEdits[node.id]).dirty);
   const localListener = isLocalListener(manual.server);
   const manualValid = Boolean(
     manual.name.trim() && manual.server.trim() && !localListener &&
@@ -531,9 +540,9 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       (manual.sshAuth === "password" ? manual.password : manual.privateKey.includes("PRIVATE KEY"))),
   );
   useEffect(() => {
-    onDirty?.(routeChanged || sourceDirty);
+    onDirty?.(routeChanged || sourceDirty || sshDirty);
     return () => onDirty?.(false);
-  }, [onDirty, routeChanged, sourceDirty]);
+  }, [onDirty, routeChanged, sourceDirty, sshDirty]);
   useEffect(() => {
     if (!initializing || !onSetupState) return;
     onSetupState({
@@ -1624,7 +1633,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                     ref={applyBtnRef}
                     type="button"
                     className={routeChanged || !active ? "primary" : ""}
-                    disabled={busy || !proxy.core_available || !routeValid}
+                    disabled={busy || !proxy.core_available || !routeValid || sshDirty}
+                    title={sshDirty ? tr("请先保存 SSH 连接方式") : undefined}
                     onClick={() => applyRoute(route)}
                   >
                     {pending === "route" ? (
@@ -1653,6 +1663,46 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                   <SafetyMessage message={error} />
                 </div>
               )}
+            </section>
+          )}
+          {sshNode && (
+            <section className="proxy-ssh-editor" aria-label={tr("SSH 连接方式")}>
+              <div className="proxy-ssh-editor-heading">
+                <h4>{tr("SSH 连接方式")}</h4>
+                <label>
+                  {tr("SSH 节点")}
+                  <select value={sshNode.id} onChange={(event) => setSSHEditorID(event.target.value)} disabled={busy}>
+                    {sshNodes.map((node) => <option key={node.id} value={node.id}>{node.name} · {node.source}</option>)}
+                  </select>
+                </label>
+              </div>
+              <fieldset disabled={busy || Boolean(sshNode.blocked_reason)}>
+                <legend>{tr("选择连接方式")}</legend>
+                {[["shared", "共享连接", "多个转发共用一条 SSH 连接，适合频繁的小请求。"],
+                  ["independent", "独立连接", "每条转发使用独立 SSH 连接，减少互相等待；建立连接会多花一点时间。"]].map(([value, title, description]) => (
+                  <label key={value} className="proxy-ssh-option">
+                    <input type="radio" name="ssh-connection-mode" value={value} checked={sshState.value === value}
+                      onChange={() => setSSHEdits((edits) => ({ ...edits, [sshNode.id]: value }))} />
+                    <span><strong>{tr(title)}</strong><small>{tr(description)}</small></span>
+                  </label>
+                ))}
+              </fieldset>
+              <div className="proxy-ssh-editor-actions">
+                <p role="status">
+                  {sshState.dirty ? tr("有未保存更改") : sshState.pending ? tr("已保存，待应用") : tr("设置已保存")}
+                  {" · "}{sshState.applied ? tr("当前运行：{0}", tr(sshState.applied === "independent" ? "独立连接" : "共享连接")) : tr("当前没有已确认运行的 SSH 连接方式")}
+                </p>
+                <div>
+                  <button type="button" disabled={busy || !sshState.dirty || Boolean(sshNode.blocked_reason)} onClick={async () => {
+                    const id = sshNode.id;
+                    if (await mutate("ssh-mode", sshModeSavePayload(sshNode, sshState.value)))
+                      setSSHEdits((edits) => { const next = { ...edits }; delete next[id]; return next; });
+                  }}>{tr("保存")}</button>
+                  <button type="button" className="primary" disabled={busy || sshDirty || !proxy.active || !proxy.core_available || !proxy.ssh_mode_pending}
+                    onClick={() => mutate("restart")}>{tr("应用并重连")}</button>
+                </div>
+              </div>
+              <small>{tr("保存不会改变当前连接。应用并重连会应用所有已保存的 SSH 修改，并重新检查联网条件；首次使用请先选择出口并应用代理。")}</small>
             </section>
           )}
           {allNodes.length > 0 && (
